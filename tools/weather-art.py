@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Draws the weather scenes' pictures into src/images, as weather_*.png and icon_*.png. Needs nothing but Python: python3 tools/weather-art.py
+"""Draws the weather scenes into src/animations and the two signs of the strip into src/images. Needs nothing but Python: python3 tools/weather-art.py
 
-A scene is a still background of 72x16 and layers that move over it (src/weather-scenes.ts says how). The bar
-takes no picture larger than the display, so rain and snow are two tiles, _a and _b, that follow each other round, and mist
-and wind are one that follows itself.
+The bar plays an animation by itself, many times faster than the app could draw it. So each scene is one whole animation: it moves
+for 5 seconds, slows down over 4 more, and ends on the picture it began with, where the bar leaves it standing. A scene whose sun,
+moon or lightning stands next to the time comes twice, since the time is in the middle (_mid) or on the left. The ones ending in
+_front have only the clouds, rain and snow, to go in front of a sunrise or sunset.
 """
+import math
 import os
 import random
 import struct
 import zlib
 
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "images")
+SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 W, H = 72, 16
 
 
@@ -66,15 +68,17 @@ class Picture:
             for i in range(other.w):
                 self.dot(x + i, y + j, other.px[j][i])
 
-    def save(self, name, kind="weather_"):
+    def save(self, name):
         raw = b"".join(b"\0" + b"".join(bytes(p) for p in row) for row in self.px)
         chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
         head = struct.pack(">IIBBBBB", self.w, self.h, 8, 6, 0, 0, 0)
-        with open(os.path.join(OUT, kind + name + ".png"), "wb") as f:
+        with open(os.path.join(SRC, "images", name + ".png"), "wb") as f:
             f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
 BLACK = (0, 0, 0, 255)
+# What the scenes are put together from, by name.
+PICTURES = {}
 
 
 def scene(top, bottom):
@@ -100,7 +104,7 @@ def cloud(light, base):
 
 
 def falling(name, count, length, colors, seed, size=1):
-    """Drops or flakes in two tiles, one above the other. No two start in the same column close together."""
+    """Drops or flakes on a strip twice as high as the display, which goes round. No two start in the same column close together."""
     period = 2 * H
     r = random.Random(seed)
     p = Picture(W, period)
@@ -117,10 +121,7 @@ def falling(name, count, length, colors, seed, size=1):
                 for i in range(size):
                     for j in range(size):
                         p.dot(x + i, top + j, c)
-    for tile, rows in (("_a", p.px[:H]), ("_b", p.px[H:])):
-        half = Picture()
-        half.px = rows
-        half.save(name + tile)
+    PICTURES[name] = p
 
 
 def bands(name, rows):
@@ -133,7 +134,7 @@ def bands(name, rows):
             for left in (x - W, x):
                 for j in range(h):
                     p.dot(left + i, y + j, c[:3] + (round(c[3] * edge),))
-    p.save(name)
+    PICTURES[name] = p
 
 
 STARS = [(4, 1), (13, 14), (22, 2), (33, 13), (36, 1), (49, 13), (52, 2), (61, 14), (66, 1), (70, 13), (29, 1), (57, 1)]
@@ -145,7 +146,7 @@ def disc(name, color, shine=None):
     p.disc(5, 6, 4.4, color, 0.7 if shine else 1.6)
     if shine:
         p.disc(4, 5, 2.2, shine, 1.5)
-    p.save(name)
+    PICTURES[name] = p
 
 
 def moon():
@@ -157,7 +158,7 @@ def moon():
             d = ((x - 7.6) ** 2 + (y - 4.6) ** 2) ** 0.5
             red, green, blue, a = p.px[y][x]
             p.px[y][x] = (red, green, blue, round(a * max(0, min(1, (d - 3.9) / 0.8))))
-    p.save("moon")
+    PICTURES["moon"] = p
 
 
 def icon(name, rows):
@@ -168,71 +169,213 @@ def icon(name, rows):
         p.dot(x, y, (0, 0, 0, 150))
     for x, y in lit:
         p.dot(x, y, rgba("#FFE9C0FF"))
-    p.save(name, "icon_")
+    p.save("icon_" + name)
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    icon("cloud", ["...##....", "..#####..", ".########", "#########", ".#######."])
-    icon("light", ["..#.#.#..", "...###...", "..#####..", "...###...", "..#.#.#.."])
-    scene("#1E6FD060", "#59B4FF50").save("day")
+def draw_pictures():
+    PICTURES["day"] = scene("#1E6FD060", "#59B4FF50")
     disc("sun", "#FFD050FF", "#FFF0A080")
     glow = Picture(21, H)
     glow.glow(10, 6, 4, 10, "#FFC04A90")
-    glow.save("glow")
+    PICTURES["glow"] = glow
     night = scene("#060A1EFF", "#101840C0")
     for x, y in STARS[::2]:
         night.dot(x, y, rgba("#FFFFFF90"))
-    night.save("night")
+    PICTURES["night"] = night
     moon()
     twinkle = Picture()
     for x, y in STARS[1::2]:
         twinkle.dot(x, y, rgba("#FFFFFFC0"))
-    twinkle.save("twinkle")
+    PICTURES["twinkle"] = twinkle
 
-    cloud("#AAB8CEF4", "#66768FF4").save("cloud_day")
-    cloud("#5A6484F4", "#343C5CF4").save("cloud_night")
-    cloud("#8A94A8F0", "#5A6478F0").save("cloud_light")
-    cloud("#5C6476F0", "#3C4456F0").save("cloud_dark")
-    scene("#5A667848", "#8A94A848").save("cloudy")
+    PICTURES["cloud_day"] = cloud("#AAB8CEF4", "#66768FF4")
+    PICTURES["cloud_night"] = cloud("#5A6484F4", "#343C5CF4")
+    PICTURES["cloud_light"] = cloud("#8A94A8F0", "#5A6478F0")
+    PICTURES["cloud_dark"] = cloud("#5C6476F0", "#3C4456F0")
+    PICTURES["cloudy"] = scene("#5A667848", "#8A94A848")
 
-    scene("#C08A4038", "#D8A86078").save("haze")
+    PICTURES["haze"] = scene("#C08A4038", "#D8A86078")
     disc("haze_sun", "#FFC87098")
     bands("haze_drift", [(2, 3, 34, 2, "#FFD89038"), (40, 8, 40, 2, "#FFD89040"), (12, 12, 38, 2, "#FFD89038")])
 
-    scene("#30384450", "#606C7850").save("fog")
+    PICTURES["fog"] = scene("#30384450", "#606C7850")
     bands("fog_near", [(0, 2, 34, 2, "#B0BCC868"), (40, 8, 34, 2, "#B0BCC860"), (8, 13, 40, 2, "#B0BCC868")])
     bands("fog_far", [(30, 5, 38, 2, "#98A6B450"), (2, 10, 30, 2, "#98A6B448"), (52, 0, 30, 1, "#98A6B450")])
 
-    scene("#1E6FD048", "#59B4FF38").save("windy")
+    PICTURES["windy"] = scene("#1E6FD048", "#59B4FF38")
     bands("wind_fast", [(28, 2, 24, 1, "#D8ECFFB0"), (4, 14, 20, 1, "#D8ECFFA0"), (56, 13, 14, 1, "#D8ECFF90")])
     bands("wind_slow", [(34, 7, 16, 1, "#D8ECFF60"), (60, 1, 14, 1, "#D8ECFF60"), (10, 0, 14, 1, "#D8ECFF50"), (34, 11, 12, 1, "#D8ECFF50")])
 
-    scene("#30405050", "#40586860").save("drizzle")
-    scene("#101A2CFF", "#101C30FF").save("drizzle_night")
+    PICTURES["drizzle"] = scene("#30405050", "#40586860")
+    PICTURES["drizzle_night"] = scene("#101A2CFF", "#101C30FF")
     falling("drops_fine", 22, 1, ["#8CC8FFA0", "#8CC8FF80"], 3)
     falling("drops_night", 18, 1, ["#6C98C890", "#6C98C870"], 5)
 
-    scene("#20304858", "#30507070").save("rain")
+    PICTURES["rain"] = scene("#20304858", "#30507070")
     falling("drops", 24, 3, ["#6CB4FFB0", "#6CB4FF90"], 7)
-    scene("#10204070", "#20407090").save("heavy_rain")
+    PICTURES["heavy_rain"] = scene("#10204070", "#20407090")
     falling("drops_heavy", 32, 5, ["#5AA4FFC8", "#5AA4FFA0"], 11)
 
-    scene("#302060A0", "#18204080").save("storm")
+    PICTURES["storm"] = scene("#302060A0", "#18204080")
     bolt = Picture(7, 14)
     for x, y, w, h in ((3, 0, 2, 3), (2, 3, 2, 3), (1, 6, 5, 1), (3, 7, 2, 3), (2, 10, 2, 2), (1, 12, 1, 2)):
         bolt.box(x, y, w, h, "#FFF080FF")
-    bolt.save("bolt")
+    PICTURES["bolt"] = bolt
 
-    scene("#38486058", "#60789870").save("snow")
+    PICTURES["snow"] = scene("#38486058", "#60789870")
     falling("flakes", 26, 1, ["#FFFFFFD0", "#FFFFFF80", "#FFFFFFB0"], 13)
     heavy = scene("#48587068", "#8098B878")
     heavy.box(0, 14, W, 2, "#E8F4FFB0")
-    heavy.save("heavy_snow")
+    PICTURES["heavy_snow"] = heavy
     falling("flakes_big", 20, 1, ["#FFFFFFC8", "#FFFFFFA0"], 17, size=2)
 
-    scene("#20405058", "#40707870").save("sleet")
+    PICTURES["sleet"] = scene("#20405058", "#40707870")
     falling("flakes_few", 14, 1, ["#FFFFFFE0", "#FFFFFFB0"], 19)
+
+
+# ---------- the scenes, as layers from the back to the front ----------
+
+def rests(name, x=0, y=0, drift=0, light=None, far=False, loose=False):
+    """A picture at one place, wandering `drift` pixels to either side. A sunrise or sunset replaces what is `far`; what is `loose`
+    stands in the room next to the time."""
+    return dict(name=name, x=x, y=y, drift=drift, light=light, far=far, loose=loose)
+
+
+def falls(name, rounds, sway=0):
+    return dict(name=name, down=rounds, sway=sway)
+
+
+def passes(name, rounds, drift=0):
+    return dict(name=name, along=rounds, drift=drift)
+
+
+SUN = [rests("glow", 29, light="pulse", far=True, loose=True), rests("sun", 34, far=True, loose=True)]
+MOON = [rests("twinkle", light="pulse", far=True), rests("moon", 34, far=True, loose=True)]
+SCENES = {
+    "clear": ("day", SUN),
+    "partly": ("day", SUN + [rests("cloud_day", 38, 6, drift=-5, loose=True)]),
+    "cloudy": ("cloudy", [rests("cloud_dark", 33, 0, drift=4), rests("cloud_dark", 3, 8, drift=3), rests("cloud_light", 46, 6, drift=-5)]),
+    "haze": ("haze", [rests("haze_sun", 34, far=True, loose=True), passes("haze_drift", 0, 9)]),
+    "fog": ("fog", [passes("fog_far", 0, -8), passes("fog_near", 0, 12)]),
+    "windy": ("windy", [passes("wind_slow", 2), passes("wind_fast", 5)]),
+    "drizzle": ("drizzle", [falls("drops_fine", 2)]),
+    "rain": ("rain", [falls("drops", 6)]),
+    "heavy_rain": ("heavy_rain", [falls("drops_heavy", 10)]),
+    "storm": ("storm", [falls("drops", 7), rests("bolt", 37, light="strike", loose=True)]),
+    "snow": ("snow", [falls("flakes", 1, 1.4)]),
+    "heavy_snow": ("heavy_snow", [falls("flakes", 2, 1.4), falls("flakes_big", 3, 2)]),
+    "sleet": ("sleet", [falls("drops", 5), falls("flakes_few", 2, 1.2)]),
+    "clear_night": ("night", MOON),
+    "partly_night": ("night", MOON + [rests("cloud_night", 38, 6, drift=-5, loose=True)]),
+    "drizzle_night": ("drizzle_night", [falls("drops_night", 2)]),
+}
+# Everything in a scene ends a loop where it began: LOOP seconds at full speed, of which the last part is slowed down over SLOW.
+FPS, LOOP, SLOW = 12, 7, 4
+# How far what is loose moves right when the time is in the middle, and to leave a rising or setting sun in sight.
+MIDDLE_X, CLEAR_OF_SUN_X = 21, 9
+# When lightning shows, in seconds of the loop. The last strike stays while the scene stands still.
+STRIKES = [(0, 0.25), (0.8, 0.9), (1.05, 1.3), (3.3, 3.38), (3.5, 3.8), (6.2, LOOP)]
+
+
+def phases():
+    """The moment of the loop each picture of an animation shows, slowing down to a stop at the end of the loop."""
+    fast = LOOP - SLOW / 2
+    for n in range(round((fast + SLOW) * FPS)):
+        t = n / FPS
+        yield t - max(0, t - fast) ** 2 / (2 * SLOW)
+    yield 0
+
+
+def frame(scene, phase, loose_x, front):
+    base, layers = SCENES[scene]
+    part = phase / LOOP
+    swing = lambda size, times: round(size * math.sin(2 * math.pi * times * part))
+    p = Picture()
+    if not front:
+        p.paste(PICTURES[base], 0, 0)
+    for layer in layers:
+        picture = PICTURES[layer["name"]]
+        if "down" in layer:
+            y = round(layer["down"] * picture.h * part) % picture.h
+            for top in (y - picture.h, y):
+                p.paste(picture, swing(layer["sway"], 2), top)
+        elif "along" in layer:
+            x = (round(layer["along"] * W * part) + swing(layer["drift"], 1)) % W
+            for left in (x - W, x):
+                p.paste(picture, left, 0)
+        elif not (front and layer["far"]):
+            opacity = 100
+            if layer["light"] == "pulse":
+                opacity = 100 - 5 * round(7 * (1 - math.cos(6 * math.pi * part)))
+            if layer["light"] == "strike" and not any(a <= phase < b for a, b in STRIKES):
+                opacity = 0
+            faded = Picture(picture.w, picture.h)
+            faded.px = [[c[:3] + (round(c[3] * opacity / 100),) for c in row] for row in picture.px]
+            p.paste(faded, layer["x"] + swing(layer["drift"], 1) + (loose_x if layer["loose"] else 0), layer["y"])
+    return [c for row in p.px for c in row]
+
+
+# ---------- the bar's animation format, as its firmware's scripts/seq2anim.py writes it ----------
+
+def runs(values, longest):
+    """(value, how often in a row), none longer than `longest`."""
+    out = []
+    for v in values:
+        if out and out[-1][0] == v and out[-1][1] < longest:
+            out[-1][1] += 1
+        else:
+            out.append([v, 1])
+    return out
+
+
+def pack_pixels(pixels):
+    """(1, runs of the same pixel) or (0, one after the other), whichever is shorter."""
+    raw = b"".join(pixels)
+    packed = b"".join(bytes([n]) + v for v, n in runs(pixels, 127))
+    return (1, packed) if len(packed) < len(raw) else (0, raw)
+
+
+def pack_mask(mask):
+    """Which pixels changed: none, all, or a bit for each."""
+    if not any(mask):
+        return 0, 0, b""
+    if all(mask):
+        return 1, 0, b""
+    bits = "".join("1" if m else "0" for m in mask)
+    return 4, len(mask), bytes(int(bits[i:i + 8].ljust(8, "0"), 2) for i in range(0, len(bits), 8))
+
+
+def save_animation(name, frames, clear):
+    """Each picture holds only what is different from the one before it. `clear` keeps the transparency."""
+    order = (lambda c: bytes((c[2], c[1], c[0], c[3]))) if clear else (lambda c: bytes((c[2], c[1], c[0])))
+    chunks, before, longest_mask, longest_pixels = [], None, 0, 0
+    for pixels in frames:
+        pixels = [order(c if c[3] else (0, 0, 0, 0)) for c in pixels]
+        mask = [before is None or a != b for a, b in zip(pixels, before or pixels)]
+        kind, bits, mask_bytes = pack_mask(mask)
+        coding, data = pack_pixels([c for c, m in zip(pixels, mask) if m])
+        chunks.append(struct.pack("<BHH", coding | kind << 4, bits, len(data)) + mask_bytes + data)
+        longest_mask, longest_pixels, before = max(longest_mask, bits), max(longest_pixels, len(data)), pixels
+    section = lambda start: struct.pack("<III", 0, len(chunks) - 1, start) + b"default\0"
+    start = struct.calcsize("<8sBBBBHHBBIIII") + len(section(0))
+    body = b"".join(chunks)
+    head = struct.pack("<8sBBBBHHBBIIII", b"bicycle1", 0, W, H, 2 if clear else 0, longest_mask, longest_pixels, FPS, 0, len(section(0)), len(body), 1, len(chunks))
+    with open(os.path.join(SRC, "animations", name + ".anim"), "wb") as f:
+        f.write(head + section(start) + body)
+
+
+def main():
+    for folder in ("animations", "images"):
+        os.makedirs(os.path.join(SRC, folder), exist_ok=True)
+    icon("cloud", ["...##....", "..#####..", ".########", "#########", ".#######."])
+    icon("light", ["..#.#.#..", "...###...", "..#####..", "...###...", "..#.#.#.."])
+    draw_pictures()
+    for name, (_, layers) in SCENES.items():
+        save_animation(name, [frame(name, phase, 0, False) for phase in phases()], False)
+        if any(layer.get("loose") for layer in layers):
+            save_animation(name + "_mid", [frame(name, phase, MIDDLE_X, False) for phase in phases()], False)
+        if not all(layer.get("far") for layer in layers):
+            save_animation(name + "_front", [frame(name, phase, CLEAR_OF_SUN_X, True) for phase in phases()], True)
 
 
 main()

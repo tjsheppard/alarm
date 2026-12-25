@@ -43,22 +43,25 @@ The app is TypeScript, run by the BUSY Bar's own JavaScript engine.
 | File | What is in it |
 | --- | --- |
 | `src/main.ts` | The app: its screens, the buttons and the wheel, the alarm itself |
-| `src/weather-scenes.ts` | How the weather scenes are put together and how they move |
 | `src/appmeta/` | The manifest, the settings screen and the icons |
-| `src/images/`, `src/sounds/` | The pictures and sounds that go into the app |
+| `src/animations/`, `src/images/`, `src/sounds/` | The weather scenes, two small pictures and the sounds that go into the app |
+| `shared/device.ts` | The few calls to the bar's HTTP API the app makes |
+| `shared/settings.ts` | Reads the app's settings |
 | `shared/sun.ts` | Sunrise and sunset, worked out from the location |
 | `shared/weather.ts` | The weather, from Open-Meteo |
 | `shared/cities.ts` | Where the cities of the bar's time zones are |
 | `tools/bar-fetch.mjs` | Lets `npm run app:install` and the like talk to the bar on Node 26 |
-| `tools/weather-art.py` | Draws the pictures: `python3 tools/weather-art.py` |
+| `tools/weather-art.py` | Draws the scenes and the pictures: `python3 tools/weather-art.py` |
 | `sounds/` | The original sounds, where they come from and how to add one |
 
 A few things that are not obvious from the code:
 
-- **Two layers.** The front display is a background (black, the weather, or the sun's sky) with information over it. A black veil between the two sets how strong the background is, and the information turns from amber to cream with a dark outline so that it always reads.
+- **Two layers.** The front display is a background (black, the weather, or the sun's sky) with information over it. The wheel sets how strong the background is, and the information turns from amber to cream with a dark outline so that it always reads.
 - **Brightness.** It belongs to the whole bar, so the app puts it back when the alarm is turned off, or at its next start if it was closed before it could.
 - **Settings.** An app can read its settings but not write them, and the bar's settings screen cannot play a sound. That is why the sound and the clock style are chosen in the app and kept there. One picked in the settings wins, and the app then stops offering the choice.
 - **Weather.** Open-Meteo has no codes for haze and wind, so they are worked out from the visibility and the gusts. After 2 hours without an answer the weather goes until there is a new one.
+- **Speed.** The bar's processor is small. It reads the app's code every time the app opens, which takes about a second for 28 KB and much longer for more, so the app talks to the bar's API directly and takes only types from BUSY's library. Drawing is slow too: the app sends only what changed, the front display first, and skips pictures it has no time for when the wheel turns quickly. The emulator is far faster than a real bar, so judge speed on a bar.
+- **Scenes.** Each weather scene is an animation the bar plays by itself. It stops on its last picture, and plays again only as a new element, so the app switches between two.
 - **Pictures.** The bar takes none larger than its display, 72x16, and keeps one in memory by its name until it restarts. Restart it after redrawing a picture.
 
 ## Build it

@@ -1,9 +1,8 @@
-import { device } from "@shared/device";
+import { del, get, post, type Element } from "@shared/device";
 import { loadValues } from "@shared/settings";
 import { sunEventBetween, type SunEvent } from "@shared/sun";
-import { loadWeather, wifiOff, zonePlace, type Place, type Weather } from "@shared/weather";
+import { loadWeather, sceneFile, wifiOff, zonePlace, SCENE_MS, WEATHER_NAMES, type Place, type Weather } from "@shared/weather";
 import manifest from "./appmeta/manifest.json";
-import { scenePhase, sceneSprites, startRun, SCENE_FRAME_MS, WEATHER_NAMES, type SceneRun } from "./weather-scenes";
 
 const APP = manifest.id;
 const STORE_KEY = "alarm";
@@ -18,8 +17,9 @@ const MINUTE_MS = 60000;
 const MAX_WAIT_MS = 30000;
 const RING_REPEAT_S = 5;
 const RING_GIVE_UP_MS = 10 * MINUTE_MS;
-const FX_FRAME_MS = 70;
-const FX_FRAMES = 12;
+const FX_MS = 600;
+// Time between two pictures of what the app moves itself. The bar needs about as long for one, so nothing piles up.
+const FRAME_MS = 40;
 
 // Warm and dim: easy on the eyes in a dark bedroom.
 const AMBER = "#FF9A3CFF";
@@ -29,7 +29,6 @@ const WAKE_DIM = "#FFE9C0A0";
 const GRAY_BRIGHT = "#FFFFFFFF";
 const GRAY_DIM = "#FFFFFF90";
 
-type Element = Parameters<typeof device.DisplayDraw>[0]["elements"][number];
 type Mode = "welcome" | "clock" | "sound" | "set" | "armed" | "ringing";
 /** Times as 19:30 or as 7:30 PM. */
 type Clock = "24" | "12";
@@ -41,8 +40,6 @@ type View = "time" | "both" | "degrees" | "sun";
 type Dial = "info" | "background" | "brightness";
 /** The bar's own brightness, in percent or left to its light sensor. */
 type Brightness = number | "auto";
-/** How far the move from one view to another has got: `left` is 1 once the time is all the way left, `sunIn` 1 once the sun's sky has replaced the weather's. */
-type Move = { left: number; sunIn: number; risen: number; sunLight: number };
 /** A sunrise or sunset on its way across the sun's view: it nears its moment from `from` on, and has drifted out of sight at `gone`. */
 type SunPath = { event: SunEvent; from: number; gone: number; last: boolean };
 /** The Sounds screen: an invitation to turn the wheel, the sounds, "Saved", and the first time how to change things later, in two notes. */
@@ -81,27 +78,18 @@ const DIAL_STEP_MS = 110;
 const DIAL_STEPS = 12;
 const DIAL_MAX_STEPS = 540;
 const SCREEN_WIDTH = 72;
-// The armed screen's views: the time alone in the middle, or slid left with something next to it, over a background that is
+// The armed screen's views: the time alone in the middle, or on the left with something next to it, over a background that is
 // black, the weather, or a sunrise or sunset with the weather in front of it.
-const BESIDE_WIDTH = 37;
-// How far the sun, the moon and lightning move right when the time is alone in the middle, into the room next to it.
-const LOOSE_X = 21;
-const CLEAR_OF_SUN_X = 9;
 const SUN_X = 36;
 const SUN_SIZE = 11;
 const HORIZON_Y = 13;
 // On black, the horizon is only drawn below the sun, and the sun stays in sight at the edge: nothing else tells the two apart.
 const SHORT_HORIZON_X = 33;
 const SHORT_HORIZON_WIDTH = 17;
-const SLIDE_MS = 600;
-const SWAP_MS = 800;
-// What was next to the time drops away in the first part, then the next thing comes up, or the sun rises or sets.
-const SUN_SLIDE_MS = 1700;
-const SUN_DROP = 0.25;
-const SUN_ENTER_MS = 1300;
-const SLIDE_FRAME_MS = 40;
-/** Layers of the front display, from the back to the front; the background's pictures take the numbers in between. */
-const Z = { sky: 4, sun: 5, near: 6, horizon: 10, veil: 11, blackSun: 12, ground: 13, blackHorizon: 14, outline: 15, info: 16, dots: 17, track: 18, fill: 19, effect: 20 };
+// How long the sun takes to rise or set into its place when its view opens.
+const SUN_ENTER_MS = 1000;
+/** Layers of the front display, from the back to the front. */
+const Z = { weather: 1, sky: 2, sun: 3, front: 4, horizon: 5, ground: 6, outline: 7, info: 8, dots: 9, track: 10, fill: 11, effect: 12 };
 // From this strength of the background on, the information has its light color and its full outline.
 const FULL_INK = 0.4;
 const OUTLINE_ALPHA = 150;
@@ -112,8 +100,6 @@ const ADJUST_MS = 5000;
 // While the wheel changes the background or the brightness, everything stays in view: the information moves up by this many
 // rows and a strip comes in below it.
 const LIFT = 3;
-const LIFT_FRAME_MS = 45;
-const STRIP_Y = 11;
 const WEATHER_REFRESH_MS = 30 * MINUTE_MS;
 const WEATHER_RETRY_MS = 5 * MINUTE_MS;
 // Without Wi-Fi asking costs nothing, and the weather should come soon after the bar is back on it.
@@ -122,10 +108,10 @@ const OFFLINE_RETRY_MS = MINUTE_MS;
 const WEATHER_STALE_MS = 120 * MINUTE_MS;
 // The dots that count the views: there while the wheel turns and a while after, then they fade.
 const DOTS_MS = 5000;
-const DOTS_FADE_STEPS = 10;
-const DOTS_FADE_STEP_MS = 80;
+const DOTS_FADE_STEPS = 4;
+const DOTS_FADE_STEP_MS = 120;
 // Clicks of the wheel closer together than this are one turn, so a spin changes the view once.
-const TURN_GAP_MS = 300;
+const TURN_GAP_MS = 120;
 // How long the sun takes to drift out of sight after its moment, unless the alarm or the next sunrise or sunset comes first.
 const SUN_DRIFT_MS = 60 * MINUTE_MS;
 /**
@@ -160,10 +146,7 @@ const pad = (n: number) => String(n).padStart(2, "0");
 /** Always 24-hour: this is also how the alarm time is stored. */
 const minutesToHM = (m: number) => `${pad(Math.floor(m / 60))}:${pad(m % 60)}`;
 /** Minutes past midnight on the bar's clock at `ms`. */
-const minutesAt = (ms: number) => {
-  const d = new Date(ms + offsetMs);
-  return d.getUTCHours() * 60 + d.getUTCMinutes();
-};
+const minutesAt = (ms: number) => Math.floor(((ms + offsetMs) % DAY_MS) / MINUTE_MS);
 /** A time of day in the chosen clock style, without its AM or PM. */
 const timeText = (m: number) => (clock === "12" ? `${((Math.floor(m / 60) + 11) % 12) + 1}:${pad(m % 60)}` : minutesToHM(m));
 const halfOfDay = (m: number) => (m < 12 * 60 ? "AM" : "PM");
@@ -187,7 +170,7 @@ const report = (err: unknown) => console.error(`${APP}: ${err instanceof Error ?
 async function loadOffset(): Promise<void> {
   offsetTriedAt = Date.now();
   try {
-    const { timestamp } = await device.TimeGet();
+    const { timestamp } = await get<{ timestamp: string }>("time");
     const m = /([+-])(\d\d):?(\d\d)$/.exec(String(timestamp));
     if (m) {
       const minutes = Number(m[2]) * 60 + Number(m[3]);
@@ -258,75 +241,104 @@ function loadStoredLevel(): number {
 
 const readBrightness = (value: unknown): Brightness => (value === "auto" || !(Number(value) >= 0) ? "auto" : Number(value));
 
+const DISPLAYS = ["front", "back"] as const;
 /** Never removed while the app shows something: the bar puts up its own "Loading..." as soon as an app has nothing on a display. */
-const KEEP_ALIVE = (["front", "back"] as const).map(
+const KEEP_ALIVE = DISPLAYS.map(
   (display) =>
     ({ id: `keep_${display}`, type: "rectangle", x: 0, y: 0, width: 1, height: 1, fill: "solid", fill_colors: ["#00000000"], border_width: 0, z_index: 0, display }) as Element,
 );
+/** An element on a display, as it was sent, and in which picture it was last part of. */
+type Shown = { element: Element; text: string; picture: number };
 
-/** Draws elements to the bar, sending only what changed since the last frame and keeping one request in flight. */
+/**
+ * Draws to the bar, sending only what changed since the last picture and keeping one request on its way. It is given what makes a
+ * picture, not the picture: when the wheel turns faster than the bar draws, only the latest one is made at all. The front display
+ * goes first, and the back one waits while there is something newer for the front.
+ */
 class Screen {
-  private shown = new Map<string, string>();
-  private wanted: Element[] | null = null;
+  private shown = { front: new Map<string, Shown>(), back: new Map<string, Shown>() };
+  private make: (() => Element[]) | null = null;
+  private picture = 0;
   private busy = false;
-  private wiped = false;
+  // Displays that have to be sent whole.
+  private wiped = { front: false, back: false };
   private lost = false;
 
-  /** Sends everything with the next frame: firmware 1.3 clears an app's screen by itself on a short Back. */
+  /** Sends everything with the next picture: firmware 1.3 clears an app's screen by itself on a short Back. */
   resend(): void {
-    this.wiped = true;
+    this.wiped = { front: true, back: true };
   }
 
-  /** An empty list takes the app off the screen; anything else keeps an invisible dot on each display with it. */
-  show(elements: Element[]): void {
-    this.wanted = elements.length > 0 ? [...KEEP_ALIVE, ...elements] : elements;
+  /** No elements take the app off the screen; anything else keeps an invisible dot on each display with it. */
+  show(make: () => Element[]): void {
+    this.make = make;
     if (!this.busy) void this.flush();
   }
 
   private async flush(): Promise<void> {
     this.busy = true;
     try {
-      while (this.wanted !== null) {
-        const elements = this.wanted;
-        this.wanted = null;
-        let all = this.wiped;
-        this.wiped = false;
-
-        const next = new Map<string, string>();
-        const changed: Element[] = [];
-        for (const el of elements) {
-          const key = JSON.stringify(el);
-          next.set(el.id, key);
-          if (this.shown.get(el.id) !== key) changed.push(el);
-        }
-        const removed: string[] = [];
-        this.shown.forEach((_key, id) => {
-          if (!next.has(id)) removed.push(id);
-        });
-
-        this.shown = next;
+      while (this.make !== null) {
+        const elements = this.make();
+        this.make = null;
+        if (elements.length > 0) elements.push(...KEEP_ALIVE);
+        this.picture += 1;
         if (this.lost) {
-          await device.DisplayClear({ application_name: APP });
+          await del("display/draw", { application_name: APP });
           this.lost = false;
-          all = true;
+          this.resend();
         }
-        if (removed.length > 0) {
-          await device.DisplayClear({ application_name: APP, element_ids: removed }).catch(() => {
-            // Refused when they are gone already: the rest may be too.
-            all = true;
-          });
-        }
-        const sent = all ? elements : changed;
-        if (sent.length > 0) await device.DisplayDraw({ application_name: APP, priority: 50, elements: sent });
+        await this.draw("front", elements);
+        if (this.make === null) await this.draw("back", elements);
       }
     } catch (err) {
-      // The bar may have missed part of the frame: start over with the next one.
-      this.shown.clear();
+      // The bar may have missed part of the picture: start over with the next one.
+      this.shown.front.clear();
+      this.shown.back.clear();
       this.lost = true;
       report(err);
     } finally {
       this.busy = false;
     }
+  }
+
+  private async draw(display: "front" | "back", elements: Element[]): Promise<void> {
+    const shown = this.shown[display];
+    const all = () => Array.from(shown.values(), ({ text }) => text);
+    let changed: string[] = [];
+    for (const element of elements) {
+      if (element.display !== display) continue;
+      const before = shown.get(element.id);
+      // The same object is the same element: only new ones have to be written out to compare them.
+      if (before?.element === element) {
+        before.picture = this.picture;
+        continue;
+      }
+      const text = JSON.stringify(element);
+      if (before?.text !== text) changed.push(text);
+      shown.set(element.id, { element, text, picture: this.picture });
+    }
+    const removed: string[] = [];
+    shown.forEach((each, id) => {
+      if (each.picture !== this.picture) removed.push(id);
+    });
+    removed.forEach((id) => shown.delete(id));
+
+    if (this.wiped[display]) changed = all();
+    this.wiped[display] = false;
+    await this.post(changed);
+    // What is new comes first, so a scene that starts again never leaves a black gap.
+    if (removed.length === 0) return;
+    try {
+      await del("display/draw", { application_name: APP, element_ids: removed });
+    } catch {
+      // Refused when they are gone already: the rest may be too.
+      await this.post(all());
+    }
+  }
+
+  private async post(elements: string[]): Promise<void> {
+    if (elements.length > 0) await post("display/draw", `{"application_name":"${APP}","priority":50,"elements":[${elements.join(",")}]}`);
   }
 }
 
@@ -371,20 +383,15 @@ function main(): void {
   // Why there is no weather, in words for the back display; null while there is, or before it is known.
   let trouble: string | null = null;
   let offline = false;
-  // The weather's scene moves for a while whenever the wheel is turned; null once it stands still.
-  let sceneRun: SceneRun | null = null;
-  let sceneTimer: ReturnType<typeof setTimeout> | null = null;
+  // The bar moves the weather's scene by itself for a while. When that began, and which of two elements it is: the bar plays an animation again only for a new one.
+  let sceneAt = 0;
+  let sceneAgain = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let ringTimer: ReturnType<typeof setInterval> | null = null;
   let lastTurn = 0;
   let arming = false;
   let dial: Dial = "info";
   let adjustTimer: ReturnType<typeof setTimeout> | null = null;
-  // How many rows the information has moved up by now.
-  let lift = 0;
-  let liftTimer: ReturnType<typeof setTimeout> | null = null;
-  // What the strip shows; it stays while the strip goes out of sight.
-  let strip: Dial = "background";
   // The background's strength, from 0 (black) to 100.
   let level = 0;
   let levelSaved = true;
@@ -394,10 +401,10 @@ function main(): void {
   let brightnessBusy = false;
   let brightnessBefore: Brightness | null = null;
   let view: View = "time";
-  let slideFrom: View = "time";
-  let slideStart = 0;
-  let slideMs = SLIDE_MS;
-  let slideTimer: ReturnType<typeof setTimeout> | null = null;
+  let viewSaved = true;
+  // Since when the sun is on its way into its view, and the timer that moves it there.
+  let sunSince = 0;
+  let sunTimer: ReturnType<typeof setTimeout> | null = null;
   // Steps of light left in the dots: all of them while they show, 0 when they are gone.
   let dotsLight = 0;
   let dotsTimer: ReturnType<typeof setTimeout> | null = null;
@@ -419,41 +426,48 @@ function main(): void {
   let autoplayTimer: ReturnType<typeof setTimeout> | null = null;
   let phaseTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** Flash is only written once the wheel is done with the background. */
-  const saveLevel = () => {
+  /** Writing takes the bar a while, so it waits until the wheel has come to rest. */
+  const saveChoices = () => {
     if (!levelSaved) localStorage.setItem(BACKGROUND_KEY, String(level));
+    if (!viewSaved) localStorage.setItem(VIEW_KEY, view);
     levelSaved = true;
+    viewSaved = true;
+  };
+
+  // Making elements is what takes the app the longest: what still looks the same as last time is not made again.
+  const kept = new Map<string, { key: string; elements: Element[] }>();
+  /** The elements of one part of a screen, made only when `key`, everything they depend on, is another than last time. */
+  const once = (part: string, key: string, make: () => Element[]): Element[] => {
+    const last = kept.get(part);
+    if (last?.key === key) return last.elements;
+    const elements = make();
+    kept.set(part, { key, elements });
+    return elements;
   };
 
   const stopTimers = () => {
     if (adjustTimer !== null) clearTimeout(adjustTimer);
-    if (liftTimer !== null) clearTimeout(liftTimer);
     adjustTimer = null;
-    liftTimer = null;
-    lift = 0;
     dial = "info";
-    saveLevel();
+    saveChoices();
     if (timer !== null) clearTimeout(timer);
     if (ringTimer !== null) clearInterval(ringTimer);
-    if (slideTimer !== null) clearTimeout(slideTimer);
+    if (sunTimer !== null) clearTimeout(sunTimer);
     if (dotsTimer !== null) clearTimeout(dotsTimer);
-    if (sceneTimer !== null) clearTimeout(sceneTimer);
-    sceneTimer = null;
-    sceneRun = null;
     timer = null;
     ringTimer = null;
-    slideTimer = null;
+    sunTimer = null;
     dotsTimer = null;
     dotsLight = 0;
   };
 
   const playSound = (id: string = alarmSound) => {
-    void device.AudioPlay({ application_name: APP, path: `sounds/${id}.snd` }).catch(report);
+    void post("audio/play", { application_name: APP, path: `sounds/${id}.snd` }).catch(report);
   };
 
   const stopSound = () => {
     // Refused when nothing is playing (the sound may have ended already): nothing to report.
-    void device.AudioStop().catch(() => undefined);
+    void del("audio/play").catch(() => undefined);
   };
 
   /* ---------- screens ---------- */
@@ -669,69 +683,49 @@ function main(): void {
     });
   };
 
-  /** How strong the background is behind the information, from 0 to 1. Without weather there is only the sun's sky. */
-  const depthAt = (sunIn: number): number => (level / 100) * (weather !== null ? 1 : sunIn);
+  /** The weather, as strong as the wheel has set it. A sunrise or sunset has its own sky, and only the clouds, rain and snow in front of it. */
+  const weatherElements = (page: View): Element[] => {
+    if (weather === null || level === 0) return [];
+    const path = sceneFile(weather, page === "sun" ? "front" : page === "time" ? "mid" : "left");
+    if (path === null) return [];
+    const front = page === "sun";
+    return once("weather", `${path} ${level} ${sceneAgain}`, () => [
+      {
+        id: sceneAgain ? "f_weather2" : "f_weather1", type: "animation", path, x: 0, y: 0, opacity: level,
+        z_index: front ? Z.front : Z.weather, display: "front",
+      } as Element,
+    ]);
+  };
 
-  /**
-   * Everything behind the information. The weather stays when the information changes; a sunrise or sunset replaces its sky, sun
-   * and stars, while its clouds, rain and snow stay in front. A black veil sets how strong it all is. The sun belongs to the
-   * information as well, so what the veil takes from it is put back in front of it: on black it is all there is.
-   */
-  const backdropElements = (now: number, move: Move, looseX: number): Element[] => {
-    const elements: Element[] = [];
+  /** The sky of a sunrise or sunset, and the sun where it is by now. On black there is just the sun on its horizon. */
+  const sunElements = (now: number): Element[] => {
+    if (sun === null) return [];
+    const { kind, at } = sun.event;
+    const look = SUN_LOOKS[kind];
+    const { a, b, t0, t1 } = sunLeg(sun, now);
+    const along = Math.min(1, Math.max(0, (now - t0) / Math.max(1, t1 - t0)));
+    const entered = sunTimer === null ? 1 : Math.min(1, Math.max(0, (now - sunSince) / SUN_ENTER_MS));
+    const place = Math.round(look.enter + (a + (b - a) * along - look.enter) * easeOut(entered));
+    // On black it stays in sight at the edge.
+    const row = level === 0 && entered === 1 ? Math.min(16, Math.max(-2, place)) : place;
+    // The sky changes in small steps after the sun's moment.
+    const drift = now < at ? 0 : Math.round(along * 16) / 16;
     const shine = level / 100;
-    const withSun = sun !== null && move.sunIn > 0;
-    if (level > 0 && weather !== null) {
-      let far = 0;
-      let near = 0;
-      for (const sprite of sceneSprites(weather, scenePhase(sceneRun, now))) {
-        if (sprite.far && move.sunIn === 1) continue;
-        const slot = sprite.far ? far++ : near++;
-        elements.push({
-          id: `${sprite.far ? "f_far" : "f_near"}${slot}`,
-          type: "image",
-          path: `images/weather_${sprite.image}.png`,
-          // A cloud or lightning leaves the rising or setting sun in sight.
-          x: sprite.x + (sprite.loose ? looseX + (sprite.far ? 0 : Math.round(CLEAR_OF_SUN_X * move.sunIn)) : 0),
-          y: sprite.y,
-          opacity: sprite.opacity,
-          z_index: sprite.far ? slot + 1 : Z.near + slot,
-          display: "front",
-        } as Element);
-      }
-    }
-    if (sun !== null && withSun) {
-      const { event } = sun;
-      const look = SUN_LOOKS[event.kind];
-      const { a, b, t0, t1 } = sunLeg(sun, now);
-      const along = Math.min(1, Math.max(0, (now - t0) / Math.max(1, t1 - t0)));
-      const spot = a + (b - a) * along;
-      const middle = Math.round(look.enter + (spot - look.enter) * easeOut(move.risen));
-      const drift = now < event.at ? 0 : along;
-      const sky = (color: string, [first, second]: number[]) => mix("#000000", color, (first + (second - first) * drift) / 255) + alphaHex(255 * move.sunIn);
-      const x = SUN_X + looseX;
-      const top = (row: number) => row - (SUN_SIZE - 1) / 2;
-      const radius = (SUN_SIZE + 1) / 2;
-      if (level > 0) {
-        elements.push(
-          box("f_sky", 0, 0, SCREEN_WIDTH, HORIZON_Y, Z.sky, [sky(look.skyTop, look.topAlpha), sky(look.skyBottom, look.bottomAlpha)]),
-          box("f_sun", x, top(middle), SUN_SIZE, SUN_SIZE, Z.sun, [look.sun + alphaHex(255 * move.sunLight)], radius),
-          box("f_horizon", 0, HORIZON_Y, SCREEN_WIDTH, 1, Z.horizon, [look.horizon + alphaHex(255 * move.sunIn)]),
-        );
-      }
-      if (level < 100) {
-        const light = alphaHex(255 * move.sunLight * (1 - shine));
-        const row = level === 0 && move.risen === 1 ? Math.min(16, Math.max(-2, middle)) : middle;
-        elements.push(
-          box("f_black_sun", x, top(row), SUN_SIZE, SUN_SIZE, Z.blackSun, [look.sun + light], radius),
-          box("f_black_horizon", SHORT_HORIZON_X + looseX, HORIZON_Y, SHORT_HORIZON_WIDTH, 1, Z.blackHorizon, [look.horizon + light]),
-        );
-      }
-      // Hides the part of the sun below the horizon.
-      elements.push(box("f_ground", 0, HORIZON_Y + 1, SCREEN_WIDTH, 15 - HORIZON_Y, Z.ground, [`#000000${alphaHex(255 * move.sunIn)}`]));
-    }
-    if (level > 0 && level < 100 && (weather !== null || withSun)) elements.push(box("f_veil", 0, 0, SCREEN_WIDTH, 16, Z.veil, [`#000000${alphaHex(255 * (1 - shine))}`]));
-    return elements;
+    return [
+      ...once("sky", `${kind} ${drift} ${level}`, () => {
+        const sky = (color: string, [first, second]: number[]) => color + alphaHex((first + (second - first) * drift) * shine);
+        const elements = [box("f_ground", 0, HORIZON_Y + 1, SCREEN_WIDTH, 15 - HORIZON_Y, Z.ground, ["#000000FF"])];
+        if (level > 0) {
+          elements.push(
+            box("f_sky", 0, 0, SCREEN_WIDTH, HORIZON_Y, Z.sky, [sky(look.skyTop, look.topAlpha), sky(look.skyBottom, look.bottomAlpha)]),
+            box("f_horizon", 0, HORIZON_Y, SCREEN_WIDTH, 1, Z.horizon, [look.horizon + alphaHex(255 * shine)]),
+          );
+        }
+        if (level < 100) elements.push(box("f_short_horizon", SHORT_HORIZON_X, HORIZON_Y, SHORT_HORIZON_WIDTH, 1, Z.ground, [`${look.horizon}FF`]));
+        return elements;
+      }),
+      ...once("sun", `${kind} ${row}`, () => [box("f_sun", SUN_X, row - (SUN_SIZE - 1) / 2, SUN_SIZE, SUN_SIZE, Z.sun, [`${look.sun}FF`], (SUN_SIZE + 1) / 2)]),
+    ];
   };
 
   /** Information over a background of this strength: with a thin dark outline, so it reads on every one of them. */
@@ -749,91 +743,73 @@ function main(): void {
     return all;
   };
 
-  /** What stands next to the time in a view, moved right by `dx` and down by `dy`. */
-  const besideElements = (which: View, dx: number, dy: number, timeColor: string, alarmColor: string, light: number): Element[] => {
-    if (dx >= BESIDE_WIDTH || dy >= 16) return [];
-    const right = SCREEN_WIDTH - 1 + dx;
-    if (which === "both") {
+  /** What stands next to the time in a view. */
+  const besideElements = (page: View, timeColor: string, alarmColor: string): Element[] => {
+    const right = SCREEN_WIDTH - 1;
+    if (page === "both") {
       const minutes = minutesAt(target);
       const alarm = timeText(minutes);
       return [
-        label("f_alarm", alarm, "extra_large", alarmColor, right + 1 - halfWidth() - timeWidth(alarm), 8 + dy, "mid_left", "front"),
+        label("f_beside", alarm, "extra_large", alarmColor, right + 1 - halfWidth() - timeWidth(alarm), 8, "mid_left", "front"),
         // Only the alarm has its AM or PM here: the time now needs none, and two would not fit.
-        ...halfElements("f_alarm", minutes, alarmColor, right + 2 - halfWidth(), dy),
+        ...halfElements("f_beside", minutes, alarmColor, right + 2 - halfWidth()),
       ];
     }
-    if (which === "degrees" && weather !== null) {
+    if (page === "degrees" && weather !== null) {
       return [
-        label("f_degrees", String(weather.degrees), "bold", timeColor, right - 11, 8 + dy, "mid_right", "front"),
+        label("f_beside", String(weather.degrees), "bold", timeColor, right - 11, 8, "mid_right", "front"),
         // The degree sign is drawn: the fonts have none.
-        { id: "f_degree", type: "rectangle", x: right - 10, y: 4 + dy, width: 3, height: 3, fill: "none", border_width: 1, border_color: timeColor, display: "front" } as Element,
-        label("f_unit", weather.unit, "bold", timeColor, right, 8 + dy, "mid_right", "front"),
+        { id: "f_degree", type: "rectangle", x: right - 10, y: 4, width: 3, height: 3, fill: "none", border_width: 1, border_color: timeColor, display: "front" } as Element,
+        label("f_unit", weather.unit, "bold", timeColor, right, 8, "mid_right", "front"),
       ];
     }
-    if (which === "sun" && sun !== null) {
-      const ink = SUN_LOOKS[sun.event.kind].ink + alphaHex(255 * light);
-      return [label("f_sun_time", timeText(minutesAt(sun.event.at)), "condensed", ink, right, 6 + dy, "mid_right", "front")];
+    if (page === "sun" && sun !== null) {
+      return [label("f_beside", timeText(minutesAt(sun.event.at)), "condensed", `${SUN_LOOKS[sun.event.kind].ink}FF`, right, 6, "mid_right", "front")];
     }
     return [];
   };
 
-  /** The information over its background, wherever the move from one view to another has got to. */
+  /** The information over its background. */
   const clockElements = (now: number, bright: boolean): Element[] => {
-    const to = viewNow(view);
-    const from = slideTimer === null ? to : viewNow(slideFrom);
-    const p = slideTimer === null ? 1 : Math.min(1, Math.max(0, (now - slideStart) / slideMs));
-    const same = from === to;
-
-    // Sideways, when the time moves between the middle and the left. Otherwise one thing drops and the next comes up.
-    const sideways = from === "time" || to === "time";
-    // The time takes as long to cross, however long the sun takes to rise.
-    const across = Math.min(1, (p * slideMs) / SLIDE_MS);
-    const leaving = !same && p < SUN_DROP;
-    const q = leaving ? p / SUN_DROP : (p - SUN_DROP) / (1 - SUN_DROP);
-    const move: Move = {
-      left: !sideways ? 1 : to === "time" ? (same ? 0 : 1 - easeOut(across)) : easeOut(across),
-      sunIn: to === "sun" ? (same ? 1 : p) : from === "sun" ? 1 - p : 0,
-      risen: to !== "sun" ? 1 : same || sideways ? p : leaving ? 0 : q,
-      sunLight: 1,
-    };
-    move.sunLight = to === "sun" ? Math.min(1, move.risen * 2) : move.sunIn;
-
-    const depth = depthAt(move.sunIn);
-    const ink = Math.min(1, depth / FULL_INK);
-    const timeColor = mix(AMBER, WAKE, ink) + alphaHex(bright ? 255 : 160);
-    const alarmColor = WAKE.slice(0, 7) + alphaHex((160 + 56 * ink) * (bright ? 1 : 0.6));
+    const page = viewNow(view);
+    // Without weather only the sun's view has a background.
+    const depth = weather !== null || page === "sun" ? level / 100 : 0;
     const time = timeText(minutesAt(now));
-    const timeX = Math.round(((SCREEN_WIDTH - timeWidth(time)) / 2) * (1 - move.left));
-    const info = [label("f_time", time, "extra_large", timeColor, timeX, 8, "mid_left", "front")];
-    const light = same ? move.sunLight : 1;
-    if (sideways) info.push(...besideElements(to === "time" ? from : to, Math.round(BESIDE_WIDTH * (1 - move.left)), 0, timeColor, alarmColor, light));
-    else if (same) info.push(...besideElements(to, 0, 0, timeColor, alarmColor, light));
-    else info.push(...besideElements(leaving ? from : to, 0, Math.round(16 * (leaving ? q * q : 1 - easeOut(q))), timeColor, alarmColor, light));
-    // The sun's page has the sun next to the time, wherever the time is on its way.
-    const looseX = to === "sun" || from === "sun" ? 0 : Math.round(LOOSE_X * (1 - move.left));
-    const lifted = info.map((el) => ({ ...el, y: (el.y ?? 0) - lift }) as Element);
-    return [...backdropElements(now, move, looseX), ...overBackground(lifted, depth)];
+    const lift = dial === "info" ? 0 : LIFT;
+    const key = `${page} ${time} ${target} ${offsetMs} ${depth} ${bright} ${lift} ${weather?.degrees} ${sun?.event.at}`;
+    const info = once("info", key, () => {
+      const ink = Math.min(1, depth / FULL_INK);
+      const timeColor = mix(AMBER, WAKE, ink) + alphaHex(bright ? 255 : 160);
+      const alarmColor = WAKE.slice(0, 7) + alphaHex((160 + 56 * ink) * (bright ? 1 : 0.6));
+      const timeX = page === "time" ? Math.round((SCREEN_WIDTH - timeWidth(time)) / 2) : 0;
+      const elements = [label("f_time", time, "extra_large", timeColor, timeX, 8, "mid_left", "front"), ...besideElements(page, timeColor, alarmColor)];
+      return overBackground(lift === 0 ? elements : elements.map((el) => ({ ...el, y: (el.y ?? 0) - lift }) as Element), depth);
+    });
+    return [...weatherElements(page), ...(page === "sun" ? sunElements(now) : []), ...info];
   };
 
   const stripValue = (): string => {
-    if (strip === "background") return level === 0 ? "Off" : `${level}%`;
+    if (dial === "background") return level === 0 ? "Off" : `${level}%`;
     return brightness === null ? "" : brightness === "auto" ? "Auto" : `${brightness}%`;
   };
 
   /** The background's or the brightness's level, small along the bottom: a cloud or a light, a bar, and the value. */
   const stripElements = (): Element[] => {
-    if (lift === 0) return [];
-    const y = STRIP_Y + 2 * (LIFT - lift);
-    const filled = strip === "background" ? level : typeof brightness === "number" ? brightness : 0;
+    const filled = dial === "background" ? level : typeof brightness === "number" ? brightness : 0;
     const width = 38;
-    const elements = overBackground([label("f_strip_value", stripValue(), "small", WAKE, 71, y + 2, "mid_right", "front")], 1);
-    elements.push(
-      { id: "f_strip_icon", type: "image", path: `images/icon_${strip === "background" ? "cloud" : "light"}.png`, x: 0, y: y - 1, z_index: Z.info, display: "front" } as Element,
-      box("f_strip_edge", 12, y + 1, width + 2, 4, Z.outline, [`#000000${alphaHex(OUTLINE_ALPHA)}`]),
-      box("f_strip_track", 13, y + 2, width, 2, Z.info, ["#6B4A2AFF"]),
-    );
-    if (filled > 0) elements.push(box("f_strip_fill", 13, y + 2, Math.max(1, Math.round((width * filled) / 100)), 2, Z.dots, [AMBER]));
-    return elements;
+    return [
+      ...once("strip", dial, () => [
+        { id: "f_strip_icon", type: "image", path: `images/icon_${dial === "background" ? "cloud" : "light"}.png`, x: 0, y: 10, z_index: Z.info, display: "front" } as Element,
+        box("f_strip_edge", 12, 12, width + 2, 4, Z.outline, [`#000000${alphaHex(OUTLINE_ALPHA)}`]),
+        box("f_strip_back", 53, 11, 19, 5, Z.outline, [`#000000${alphaHex(OUTLINE_ALPHA)}`]),
+        box("f_strip_track", 13, 13, width, 2, Z.info, ["#6B4A2AFF"]),
+      ]),
+      ...once("value", `${stripValue()} ${filled}`, () => {
+        const elements = filled > 0 ? [box("f_strip_fill", 13, 13, Math.max(1, Math.round((width * filled) / 100)), 2, Z.dots, [AMBER])] : [];
+        if (stripValue() !== "") elements.push({ ...label("f_strip_value", stripValue(), "small", WAKE, 71, 13, "mid_right", "front"), z_index: Z.info } as Element);
+        return elements;
+      }),
+    ];
   };
 
   /** The back display while the wheel changes one of the two. */
@@ -853,8 +829,14 @@ function main(): void {
   const armedElements = (): Element[] => {
     const now = Date.now();
     // The strip is where the progress line is otherwise.
-    const elements = [...clockElements(now, true), ...(lift === 0 ? progressBar(now) : stripElements()), ...dotElements()];
-    if (dial !== "info") return [...elements, ...adjustBack()];
+    const elements = [...clockElements(now, true), ...(dial === "info" ? once("progress", String(litDots(now)), () => progressBar(now)) : stripElements()), ...once("dots", `${dotsLight} ${viewNow(view)} ${viewsNow().length}`, dotElements)];
+    if (dial !== "info") return [...elements, ...once("back", `${dial} ${stripValue()}`, adjustBack)];
+    const key = `${viewNow(view)} ${minutesAt(now)} ${timeLeft(target, now)} ${target} ${offsetMs} ${sun?.event.at} ${weather?.kind} ${weather?.degrees} ${level > 0} ${trouble}`;
+    return [...elements, ...once("back", key, () => armedBack(now))];
+  };
+
+  const armedBack = (now: number): Element[] => {
+    const elements: Element[] = [];
     const degrees = viewNow(view) === "degrees";
     if (degrees && weather !== null) {
       elements.push(
@@ -900,7 +882,7 @@ function main(): void {
         while (brightnessWanted !== null) {
           const next = brightnessWanted;
           brightnessWanted = null;
-          await device.DisplayBrightnessSet({ value: next as Parameters<typeof device.DisplayBrightnessSet>[0]["value"] });
+          await post(`display/brightness?value=${next}`);
         }
       } catch (err) {
         report(err);
@@ -940,7 +922,7 @@ function main(): void {
     restoreBrightness();
     mode = "set";
     sun = null;
-    screen.show(setElements());
+    screen.show(setElements);
     scheduleSetRefresh();
   };
 
@@ -968,16 +950,16 @@ function main(): void {
     playSound(id);
     pulseTimer = setInterval(() => {
       pulseBright = !pulseBright;
-      screen.show(soundElements());
+      screen.show(soundElements);
     }, PULSE_MS);
     previewEnd = setTimeout(() => {
       previewEnd = null;
       // The sound has finished by itself: nothing left to stop.
       previewing = false;
       stopPreview();
-      screen.show(soundElements());
+      screen.show(soundElements);
     }, (SOUND_SECONDS[id] ?? 5) * 1000 + 200);
-    screen.show(soundElements());
+    screen.show(soundElements);
   };
 
   const clearPhaseTimer = () => {
@@ -990,10 +972,10 @@ function main(): void {
     dialStep = 0;
     dialTimer = setInterval(() => {
       dialStep += 1;
-      screen.show(elements());
+      screen.show(elements);
       if (dialStep >= DIAL_MAX_STEPS) stopPreview();
     }, DIAL_STEP_MS);
-    screen.show(elements());
+    screen.show(elements);
   };
 
   /** The clock question. Coming back to it from the sound opens on the style already chosen. */
@@ -1003,14 +985,14 @@ function main(): void {
     mode = "clock";
     clockPhase = phase;
     if (phase === "title") startDial(clockStyleElements);
-    else screen.show(clockStyleElements());
+    else screen.show(clockStyleElements);
   };
 
   /** Says that there are two things to set up, before the first of them. */
   const enterWelcome = () => {
     mode = "welcome";
     phaseTimer = setTimeout(() => enterClock("title"), WELCOME_MS);
-    screen.show(welcomeElements());
+    screen.show(welcomeElements);
   };
 
   const afterClock = () => {
@@ -1024,7 +1006,7 @@ function main(): void {
     localStorage.setItem(CLOCK_KEY, clock);
     clockPhase = "saved";
     phaseTimer = setTimeout(afterClock, SAVED_MS);
-    screen.show(clockStyleElements());
+    screen.show(clockStyleElements);
   };
 
   /** Shows the sound under the cursor and plays it once the wheel has come to rest. */
@@ -1032,7 +1014,7 @@ function main(): void {
     stopPreview();
     soundPhase = "browse";
     autoplayTimer = setTimeout(startPreview, AUTOPLAY_MS);
-    screen.show(soundElements());
+    screen.show(soundElements);
   };
 
   /** Where the alarm sound is heard and chosen: the bar's own settings screen cannot play audio. */
@@ -1057,7 +1039,7 @@ function main(): void {
     if (soundPhase === "note") {
       soundPhase = "settings";
       phaseTimer = setTimeout(leaveSound, NOTE_MS);
-      screen.show(soundElements());
+      screen.show(soundElements);
       return;
     }
     if (!noteNext) {
@@ -1067,7 +1049,7 @@ function main(): void {
     noteNext = false;
     soundPhase = "note";
     phaseTimer = setTimeout(afterSaved, NOTE_MS);
-    screen.show(soundElements());
+    screen.show(soundElements);
   };
 
   /** Keeps the sound under the cursor as the alarm and says so for a moment. */
@@ -1083,7 +1065,7 @@ function main(): void {
     numbered = false;
     soundPhase = "saved";
     phaseTimer = setTimeout(afterSaved, SAVED_MS);
-    screen.show(soundElements());
+    screen.show(soundElements);
   };
 
   /** Reads the clock's offset again when it is due. Checks can be a fraction of a second apart, so a failed read waits before it is tried again. */
@@ -1095,10 +1077,10 @@ function main(): void {
 
   /** An alarm is a time of day: when the clocks change, or the bar's time zone, its moment moves along. */
   const followClock = () => {
-    if (mode === "set") screen.show(setElements());
+    if (mode === "set") screen.show(setElements);
     if (mode !== "armed" || targetOffset === offsetMs) return;
     if (targetOffset === null) {
-      screen.show(armedElements());
+      screen.show(armedElements);
       return;
     }
     const now = Date.now();
@@ -1119,7 +1101,7 @@ function main(): void {
       timer = null;
       if (mode !== "set") return;
       refreshOffset();
-      screen.show(setElements());
+      screen.show(setElements);
       scheduleSetRefresh();
     }, MINUTE_MS - (Date.now() % MINUTE_MS) + 20);
   };
@@ -1137,28 +1119,11 @@ function main(): void {
     return { event, from, gone, last: next === null };
   };
 
-  /** Sets the weather's scene going, if it is in view: it moves for a while, then stands still until the wheel is turned again. */
-  const startScene = () => {
-    if (mode !== "armed" || arming || level === 0 || weather === null) return;
-    sceneRun = startRun(sceneRun, Date.now());
-    if (sceneTimer !== null) return;
-    const step = () => {
-      sceneTimer = null;
-      if (scenePhase(sceneRun, Date.now()) === 0) sceneRun = null;
-      else sceneTimer = setTimeout(step, SCENE_FRAME_MS);
-      // A move between views draws the scene too, and more often.
-      if (slideTimer === null) screen.show(armedElements());
-    };
-    sceneTimer = setTimeout(step, SCENE_FRAME_MS);
-  };
-
-  /** Moves the information up to make room for the strip, or back down once it is no longer needed. */
-  const moveLift = () => {
-    liftTimer = null;
-    const wanted = dial === "info" ? 0 : LIFT;
-    if (lift !== wanted) lift += lift < wanted ? 1 : -1;
-    if (lift !== wanted) liftTimer = setTimeout(moveLift, LIFT_FRAME_MS);
-    screen.show(armedElements());
+  /** Has the weather's scene move again, unless it still does: the wheel was turned to it. */
+  const playScene = () => {
+    if (Math.abs(Date.now() - sceneAt) < SCENE_MS) return;
+    sceneAt = Date.now();
+    sceneAgain = !sceneAgain;
   };
 
   /** Gives the wheel something else to do, or back to the information. */
@@ -1168,23 +1133,20 @@ function main(): void {
     adjustTimer = null;
     dotsTimer = null;
     dotsLight = 0;
-    if (dial === "background") saveLevel();
+    if (dial === "background") saveChoices();
     dial = next;
-    if (next !== "info") strip = next;
     if (next !== "info") adjustTimer = setTimeout(() => setDial("info"), ADJUST_MS);
-    if (next === "background") startScene();
+    if (next === "background") playScene();
     if (next === "brightness" && brightnessBefore === null) {
       brightness = null;
-      void device
-        .DisplayBrightnessGet()
+      void get<{ value: unknown }>("display/brightness")
         .then(({ value }) => {
           brightness ??= readBrightness(value);
-          if (mode === "armed" && dial === "brightness") screen.show(armedElements());
+          if (mode === "armed" && dial === "brightness") screen.show(armedElements);
         })
         .catch(report);
     }
-    if (liftTimer === null) moveLift();
-    else screen.show(armedElements());
+    screen.show(armedElements);
   };
 
   /** A turn of the wheel while it changes the background or the brightness. */
@@ -1193,20 +1155,19 @@ function main(): void {
       const next = Math.min(100, Math.max(0, level + (delta > 0 ? LEVEL_STEP : -LEVEL_STEP)));
       if (next !== level) levelSaved = false;
       level = next;
-      startScene();
     } else {
       turnBrightness(delta);
     }
     if (adjustTimer !== null) clearTimeout(adjustTimer);
     adjustTimer = setTimeout(() => setDial("info"), ADJUST_MS);
-    screen.show(armedElements());
+    screen.show(armedElements);
   };
 
-  /** Moves to the wanted view when it has just become possible, or away from it when it no longer is. `was` is what showed before. */
+  /** Draws the armed screen after something about its views has changed. `was` is the one that showed before. */
   const settleView = (was: View) => {
     if (mode !== "armed" || arming) return;
-    if (viewNow(view) === was) screen.show(armedElements());
-    else startSlide(was, SWAP_MS);
+    if (viewNow(view) === "sun" && was !== "sun") enterSun();
+    else screen.show(armedElements);
   };
 
   /** Finds out where the bar is and what the weather is there, when either is missing or getting old. */
@@ -1245,14 +1206,14 @@ function main(): void {
         weatherAt = Date.now();
         trouble = null;
         offline = false;
+        if (changed) playScene();
         settleView(before);
-        if (changed) startScene();
       } catch (err) {
         offline = await wifiOff();
         trouble = offline ? "No weather: Wi-Fi is off" : "No weather right now";
         // Without Wi-Fi it fails every minute, and that is no surprise.
         if (!offline) report(err);
-        if (!stopped && mode === "armed" && !arming && weather === null) screen.show(armedElements());
+        if (!stopped && mode === "armed" && !arming && weather === null) screen.show(armedElements);
       } finally {
         weatherBusy = false;
       }
@@ -1279,30 +1240,32 @@ function main(): void {
     if (sun !== null && !sun.last && now >= sun.gone) {
       const next = sunPath(now);
       sun = next ?? { ...sun, last: true };
-      if (next !== null && view === "sun") startSlide("sun", SUN_ENTER_MS);
+      if (next !== null && view === "sun") enterSun();
     }
-    screen.show(armedElements());
+    screen.show(armedElements);
     scheduleCheck();
   };
 
   /** A band opens from the middle of the front display, then fades away over the armed screen. */
   const playArmEffect = () => {
-    let frame = 0;
+    const since = Date.now();
+    sceneAt = since;
+    const withBand = (): Element[] => {
+      const p = Math.min(1, Math.max(0, (Date.now() - since) / FX_MS));
+      const half = Math.max(1, Math.round((SCREEN_WIDTH / 2) * Math.min(1, p * 2)));
+      return [...armedElements(), box("f_fx", SCREEN_WIDTH / 2 - half, 0, 2 * half, 16, Z.effect, [`#FF9A3C${alphaHex(140 * Math.min(1, (1 - p) * 2))}`])];
+    };
     const step = () => {
       timer = null;
       if (mode !== "armed") return;
-      const elements = armedElements();
-      if (frame < FX_FRAMES) {
-        const p = frame / (FX_FRAMES - 1);
-        const half = Math.max(1, Math.round((SCREEN_WIDTH / 2) * Math.min(1, p * 2)));
-        elements.push(box("f_fx", SCREEN_WIDTH / 2 - half, 0, 2 * half, 16, Z.effect, [`#FF9A3C${alphaHex(140 * Math.min(1, (1 - p) * 2))}`]));
-        frame += 1;
-        screen.show(elements);
-        timer = setTimeout(step, FX_FRAME_MS);
+      // A clock that stepped back would otherwise hold it.
+      if (Math.abs(Date.now() - since) < FX_MS) {
+        screen.show(withBand);
+        timer = setTimeout(step, FRAME_MS);
       } else {
         arming = false;
-        screen.show(elements);
-        startScene();
+        if (viewNow(view) === "sun") enterSun();
+        else screen.show(armedElements);
         scheduleCheck();
       }
     };
@@ -1316,34 +1279,33 @@ function main(): void {
     const fade = () => {
       dotsLight -= 1;
       dotsTimer = dotsLight > 0 ? setTimeout(fade, DOTS_FADE_STEP_MS) : null;
-      screen.show(armedElements());
+      if (dotsTimer === null) saveChoices();
+      screen.show(armedElements);
     };
     dotsTimer = setTimeout(fade, DOTS_MS);
   };
 
-  /** Runs the move from one view to the current one. */
-  const startSlide = (from: View, ms: number) => {
-    if (slideTimer !== null) clearTimeout(slideTimer);
-    slideFrom = from;
-    slideStart = Date.now();
-    slideMs = ms;
+  /** Lets the sun rise or set into its view. */
+  const enterSun = () => {
+    if (sunTimer !== null) clearTimeout(sunTimer);
+    sunSince = Date.now();
     const step = () => {
-      const passed = Date.now() - slideStart;
-      // A clock that stepped back would otherwise hold the slide.
-      slideTimer = passed >= 0 && passed < slideMs ? setTimeout(step, SLIDE_FRAME_MS) : null;
-      screen.show(armedElements());
+      const passed = Date.now() - sunSince;
+      // A clock that stepped back would otherwise hold the sun.
+      sunTimer = passed >= 0 && passed < SUN_ENTER_MS && viewNow(view) === "sun" ? setTimeout(step, FRAME_MS) : null;
+      screen.show(armedElements);
     };
     step();
-    startScene();
   };
 
   /** Moves to the next view, or back to the one before: the time alone, with the alarm time, with the temperature, with the sunrise or sunset if there is one. */
   const switchView = (delta: number) => {
     const views = viewsNow();
-    const from = viewNow(view);
-    view = views[(views.indexOf(from) + (delta > 0 ? 1 : -1) + views.length) % views.length];
-    localStorage.setItem(VIEW_KEY, view);
-    startSlide(from, view === "sun" ? SUN_SLIDE_MS : from === "time" || view === "time" ? SLIDE_MS : SWAP_MS);
+    view = views[(views.indexOf(viewNow(view)) + (delta > 0 ? 1 : -1) + views.length) % views.length];
+    viewSaved = false;
+    playScene();
+    if (view === "sun") enterSun();
+    else screen.show(armedElements);
     // The sun moves on its own time while it is in view.
     if (timer !== null) clearTimeout(timer);
     scheduleCheck();
@@ -1363,7 +1325,7 @@ function main(): void {
     if (!snooze) {
       playArmEffect();
     } else {
-      screen.show(armedElements());
+      screen.show(armedElements);
       scheduleCheck();
     }
   };
@@ -1373,11 +1335,12 @@ function main(): void {
     mode = "ringing";
     const startedAt = Date.now();
     let seconds = 0;
-    screen.show(ringingElements(true));
+    screen.show(() => ringingElements(true));
     playSound();
     ringTimer = setInterval(() => {
       seconds += 1;
-      screen.show(ringingElements(seconds % 2 === 0));
+      const bright = seconds % 2 === 0;
+      screen.show(() => ringingElements(bright));
       if (seconds % RING_REPEAT_S === 0) playSound();
       if (Date.now() - startedAt > RING_GIVE_UP_MS) {
         stopSound();
@@ -1395,7 +1358,7 @@ function main(): void {
       // The first turn shows the first style, every other one switches between the two.
       if (clockPhase === "browse") clock = clock === "24" ? "12" : "24";
       clockPhase = "browse";
-      screen.show(clockStyleElements());
+      screen.show(clockStyleElements);
       return;
     }
     if (mode === "sound") {
@@ -1423,7 +1386,7 @@ function main(): void {
     const step = gap < 90 ? 15 : gap < 220 ? 5 : 1;
     const next = step === 1 ? alarmMinutes + delta : (delta > 0 ? Math.floor(alarmMinutes / step) + 1 : Math.ceil(alarmMinutes / step) - 1) * step;
     alarmMinutes = ((next % 1440) + 1440) % 1440;
-    screen.show(setElements());
+    screen.show(setElements);
   };
 
   const quit = () => {
@@ -1431,7 +1394,7 @@ function main(): void {
     stopTimers();
     stopPreview();
     clearPhaseTimer();
-    screen.show([]);
+    screen.show(() => []);
     // Not detached from inside the handler itself: with nothing else left, the unbind stops the app while it is still running.
     setTimeout(unbind, 0);
   };
@@ -1460,7 +1423,7 @@ function main(): void {
       } else if (clockPhase === "title") {
         stopPreview();
         clockPhase = "browse";
-        screen.show(clockStyleElements());
+        screen.show(clockStyleElements);
       } else if (clockPhase === "browse") {
         chooseClock();
       } else {
@@ -1484,7 +1447,7 @@ function main(): void {
         // Back first returns the alarm time to the current time and forgets the saved one; Back again leaves.
         localStorage.removeItem(STORE_KEY);
         alarmMinutes = currentMinutes();
-        screen.show(setElements());
+        screen.show(setElements);
       } else if (event.key === "back") {
         quit();
       } else {

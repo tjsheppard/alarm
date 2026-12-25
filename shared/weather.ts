@@ -1,7 +1,7 @@
 // Where the bar is and what the weather is there, from Open-Meteo (https://open-meteo.com): free for apps without ads or
 // subscriptions, no key, CC BY 4.0, so its name is shown next to the weather.
 import { cityPosition } from "./cities";
-import { device } from "./device";
+import { get } from "./device";
 
 export type Place = { name: string; lat: number; lon: number };
 export type WeatherKind =
@@ -21,7 +21,7 @@ async function getJson(url: string): Promise<unknown> {
 
 /** The city of the bar's time zone, for a location left on Auto. Null when the zone is no city. */
 export async function zonePlace(): Promise<Place | null> {
-  const { name } = await device.TimeTimezoneGet();
+  const { name } = await get<{ name?: string }>("time/timezone");
   const position = cityPosition(name ?? "");
   return name && position !== null ? { name, ...position } : null;
 }
@@ -29,7 +29,7 @@ export async function zonePlace(): Promise<Place | null> {
 /** The bar's Wi-Fi is not connected. False as well when the bar does not say. */
 export async function wifiOff(): Promise<boolean> {
   try {
-    const { state } = await device.WifiStatusGet();
+    const { state } = await get<{ state?: string }>("wifi/status");
     return state !== undefined && state !== "connected";
   } catch {
     return false;
@@ -66,4 +66,33 @@ export async function loadWeather(place: Place, unit: "C" | "F"): Promise<Weathe
     degrees: Math.round(now.temperature_2m) || 0,
     unit,
   };
+}
+
+export const WEATHER_NAMES: Record<WeatherKind, string> = {
+  clear: "Clear",
+  partly: "Partly cloudy",
+  cloudy: "Cloudy",
+  haze: "Haze",
+  fog: "Fog",
+  windy: "Windy",
+  drizzle: "Drizzle",
+  rain: "Rain",
+  heavy_rain: "Heavy rain",
+  storm: "Thunderstorm",
+  snow: "Snow",
+  heavy_snow: "Heavy snow",
+  sleet: "Freezing rain",
+};
+
+// The scenes that look different by night, and those with something next to the time: their animations come in more than one version.
+const NIGHT: WeatherKind[] = ["clear", "partly", "drizzle"];
+const BESIDE: WeatherKind[] = ["clear", "partly", "haze", "storm"];
+/** How long an animation of tools/weather-art.py moves before it stands still. */
+export const SCENE_MS = 9200;
+
+/** The animation of the weather, with the time in the middle or on the left, or only what goes in front of a sunrise or sunset. Null when there is none. */
+export function sceneFile({ kind, night }: Weather, where: "mid" | "left" | "front"): string | null {
+  if (where === "front" && kind === "clear") return null;
+  const end = where === "front" ? "_front" : where === "mid" && BESIDE.includes(kind) ? "_mid" : "";
+  return `animations/${kind}${night && NIGHT.includes(kind) ? "_night" : ""}${end}.anim`;
 }

@@ -11,7 +11,7 @@ globalThis.fetch = (input, init = {}) => {
   const { method = "GET", headers, body, signal } = init;
   return new Promise((resolve, reject) => {
     const fail = (err) => reject(signal?.aborted ? signal.reason : err);
-    const call = request(url, { method, headers, signal }, (res) => {
+    const call = request(url, { method, headers, signal, insecureHTTPParser: true }, (res) => {
       const chunks = [];
       res.on("data", (chunk) => chunks.push(chunk));
       res.on("error", fail);

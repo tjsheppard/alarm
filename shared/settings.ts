@@ -8,7 +8,7 @@
 // BUSY Bar (APPS, the app's card, Setup) or in the BUSY Bar's web page, and the app sees them the next time it asks. Ask at
 // the start of the app.
 import manifest from "../src/appmeta/manifest.json";
-import { device } from "./device";
+import { get } from "./device";
 
 /** The values: field id -> value; a group is a nested map. */
 export type SettingsValues = Record<string, unknown>;
@@ -19,8 +19,8 @@ export type SettingsValues = Record<string, unknown>;
  */
 export async function loadValues(): Promise<SettingsValues | null> {
   try {
-    const answer: unknown = await device.AppsSettingsGet({ app_id: manifest.id });
-    const values = (answer as { values?: unknown } | null)?.values;
+    const answer = await get<{ values?: unknown }>(`apps/settings?app_id=${manifest.id}`);
+    const values = answer.values;
     return values !== null && typeof values === "object" ? (values as SettingsValues) : null;
   } catch {
     return null;
