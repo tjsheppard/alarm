@@ -30,11 +30,11 @@ The first start asks for the clock style and the sound. After that, both can be 
 - The alarm only rings while the app is running. The BUSY Bar does not start apps by itself, so after a restart or a power cut the app has to be opened and the alarm turned on again.
 - It plays at the volume the bar is set to, and stops by itself after 10 minutes.
 - It keeps to the time of day when the clocks change overnight. A snooze keeps its length.
-- Without internet there is no weather. The alarm never waits for it.
+- The weather needs the bar to be on Wi-Fi; a phone connected over Bluetooth is not enough. Without it the back display says so, and the alarm, the sunrise and the sunset work as always.
 
 ## Privacy
 
-The weather comes from [Open-Meteo](https://open-meteo.com). It is sent the location rounded to about a kilometer, when the app opens and every 30 minutes while an alarm is on. With the location on Auto, the app uses the main city of the bar's time zone and looks up once where that city is, also with Open-Meteo. The sunrise and sunset are worked out on the bar. Nothing else leaves it.
+The weather comes from [Open-Meteo](https://open-meteo.com). It is sent the location rounded to about a kilometer, when the app opens and every 30 minutes while an alarm is on. With the location on Auto, that is the main city of the bar's time zone, whose position the app knows itself. The sunrise and sunset are worked out on the bar. Nothing else leaves it.
 
 ## How it works
 
@@ -47,7 +47,9 @@ The app is TypeScript, run by the BUSY Bar's own JavaScript engine.
 | `src/appmeta/` | The manifest, the settings screen and the icons |
 | `src/images/`, `src/sounds/` | The pictures and sounds that go into the app |
 | `shared/sun.ts` | Sunrise and sunset, worked out from the location |
-| `shared/weather.ts` | The location and the weather, from Open-Meteo |
+| `shared/weather.ts` | The weather, from Open-Meteo |
+| `shared/cities.ts` | Where the cities of the bar's time zones are |
+| `tools/bar-fetch.mjs` | Lets `npm run app:install` and the like talk to the bar on Node 26 |
 | `tools/weather-art.py` | Draws the pictures: `python3 tools/weather-art.py` |
 | `sounds/` | The original sounds, where they come from and how to add one |
 
@@ -61,7 +63,7 @@ A few things that are not obvious from the code:
 
 ## Build it
 
-With Node 24 and a BUSY Bar connected over USB:
+With Node 26 (24 works too) and a BUSY Bar connected over USB:
 
 ```sh
 npm ci

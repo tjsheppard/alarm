@@ -8,13 +8,13 @@
   "scripts": {
     "typecheck": "tsc",
     "build": "busy-cli build",
-    "app:install": "busy-cli app install",
-    "app:uninstall": "busy-cli app uninstall",
-    "app:run": "busy-cli app run",
-    "app:stop": "busy-cli app stop"
+    "app:install": "node --import ./tools/bar-fetch.mjs node_modules/@busy-app/cli/dist/index.js app install",
+    "app:uninstall": "node --import ./tools/bar-fetch.mjs node_modules/@busy-app/cli/dist/index.js app uninstall",
+    "app:run": "node --import ./tools/bar-fetch.mjs node_modules/@busy-app/cli/dist/index.js app run",
+    "app:stop": "node --import ./tools/bar-fetch.mjs node_modules/@busy-app/cli/dist/index.js app stop"
   },
   "engines": {
-    "node": ">=24 <26"
+    "node": ">=24"
   },
   "devDependencies": {
     "@busy-app/cli": "^0.6.0",

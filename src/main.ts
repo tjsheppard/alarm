@@ -1,7 +1,7 @@
 import { device } from "@shared/device";
 import { loadValues } from "@shared/settings";
 import { sunEventBetween, type SunEvent } from "@shared/sun";
-import { loadWeather, zonePlace, type Place, type Weather } from "@shared/weather";
+import { loadWeather, wifiOff, zonePlace, type Place, type Weather } from "@shared/weather";
 import manifest from "./appmeta/manifest.json";
 import { scenePhase, sceneSprites, startRun, SCENE_FRAME_MS, WEATHER_NAMES, type SceneRun } from "./weather-scenes";
 
@@ -116,6 +116,8 @@ const LIFT_FRAME_MS = 45;
 const STRIP_Y = 11;
 const WEATHER_REFRESH_MS = 30 * MINUTE_MS;
 const WEATHER_RETRY_MS = 5 * MINUTE_MS;
+// Without Wi-Fi asking costs nothing, and the weather should come soon after the bar is back on it.
+const OFFLINE_RETRY_MS = MINUTE_MS;
 // Older than this it says nothing about now: it goes until there is new weather.
 const WEATHER_STALE_MS = 120 * MINUTE_MS;
 // The dots that count the views: there while the wheel turns and a while after, then they fade.
@@ -366,6 +368,9 @@ function main(): void {
   let weatherAt = 0;
   let weatherTriedAt = 0;
   let weatherBusy = false;
+  // Why there is no weather, in words for the back display; null while there is, or before it is known.
+  let trouble: string | null = null;
+  let offline = false;
   // The weather's scene moves for a while whenever the wheel is turned; null once it stands still.
   let sceneRun: SceneRun | null = null;
   let sceneTimer: ReturnType<typeof setTimeout> | null = null;
@@ -837,7 +842,7 @@ function main(): void {
     return [
       label("b_a_name", background ? "BACKGROUND" : "BRIGHTNESS", "small", GRAY_DIM, 74, 10, "center", "back"),
       label("b_a_value", stripValue(), "bold", GRAY_BRIGHT, 74, 30, "center", "back"),
-      label("b_a_what", background ? "Turn to fade the weather." : "Turn past 100% for Auto.", "small", GRAY_BRIGHT, 74, 50, "center", "back"),
+      label("b_a_what", background ? `Turn to fade the ${weather === null ? "sky" : "weather"}.` : "Turn past 100% for Auto.", "small", GRAY_BRIGHT, 74, 50, "center", "back"),
       label("b_a_next", background ? "OK: brightness. Back: done." : "OK or Back: done.", "small", GRAY_DIM, 74, 70, "center", "back"),
     ];
   };
@@ -868,6 +873,7 @@ function main(): void {
     }
     // Open-Meteo asks for its name next to its data, and the scene behind the information is that too.
     if (weather !== null && (degrees || level > 0)) elements.push(label("b_credit", "Weather: Open-Meteo.com", "small", GRAY_DIM, 74, 62, "center", "back"));
+    else if (weather === null && trouble !== null) elements.push(label("b_credit", trouble, "small", GRAY_DIM, 74, 62, "center", "back"));
     elements.push(label("b_hint", hasBackground() ? "OK: background, brightness" : "OK: brightness", "small", GRAY_DIM, 74, 74, "center", "back"));
     return elements;
   };
@@ -1212,7 +1218,7 @@ function main(): void {
       settleView(was);
     }
     const wanted = place === null || (settings.weather !== null && (weather === null || Math.abs(now - weatherAt) > WEATHER_REFRESH_MS));
-    if (!wanted || weatherBusy || Math.abs(now - weatherTriedAt) < WEATHER_RETRY_MS) return;
+    if (!wanted || weatherBusy || Math.abs(now - weatherTriedAt) < (offline ? OFFLINE_RETRY_MS : WEATHER_RETRY_MS)) return;
     weatherBusy = true;
     weatherTriedAt = now;
     void (async () => {
@@ -1220,7 +1226,11 @@ function main(): void {
         if (place === null) {
           place = settings.place ?? (await zonePlace());
           const before = viewNow(view);
-          if (stopped || place === null) return;
+          if (stopped) return;
+          if (place === null) {
+            trouble = settings.weather === null ? null : "No weather: no location set";
+            return;
+          }
           if (mode === "armed" && sun === null) {
             sun = sunPath(armedAt);
             settleView(before);
@@ -1233,10 +1243,16 @@ function main(): void {
         const changed = weather === null || weather.kind !== next.kind || weather.night !== next.night;
         weather = next;
         weatherAt = Date.now();
+        trouble = null;
+        offline = false;
         settleView(before);
         if (changed) startScene();
       } catch (err) {
-        report(err);
+        offline = await wifiOff();
+        trouble = offline ? "No weather: Wi-Fi is off" : "No weather right now";
+        // Without Wi-Fi it fails every minute, and that is no surprise.
+        if (!offline) report(err);
+        if (!stopped && mode === "armed" && !arming && weather === null) screen.show(armedElements());
       } finally {
         weatherBusy = false;
       }

@@ -1,5 +1,6 @@
 // Where the bar is and what the weather is there, from Open-Meteo (https://open-meteo.com): free for apps without ads or
 // subscriptions, no key, CC BY 4.0, so its name is shown next to the weather.
+import { cityPosition } from "./cities";
 import { device } from "./device";
 
 export type Place = { name: string; lat: number; lon: number };
@@ -7,19 +8,6 @@ export type WeatherKind =
   | "clear" | "partly" | "cloudy" | "haze" | "fog" | "windy" | "drizzle" | "rain"
   | "heavy_rain" | "storm" | "snow" | "heavy_snow" | "sleet";
 export type Weather = { kind: WeatherKind; night: boolean; degrees: number; unit: "C" | "F" };
-
-const PLACE_KEY = "place";
-/** Cities of the bar's time zone list that the place search does not know, or takes for another. "Universal" is no city. */
-const ZONE_PLACES: Record<string, [number, number] | null> = {
-  Universal: null,
-  Midway: [28.21, -177.37],
-  Gambier: [-23.12, -134.97],
-  "Inland Empire": [33.95, -117.4],
-  "St Johns": [47.56, -52.71],
-  Godthab: [64.18, -51.72],
-  "Cape Verde": [14.93, -23.51],
-  Katmandu: [27.72, 85.32],
-};
 
 // Gusts from here on, in km/h, make a dry day windy; seeing less far than this, in meters, makes it hazy.
 const WINDY_GUSTS = 50;
@@ -31,31 +19,21 @@ async function getJson(url: string): Promise<unknown> {
   return res.json();
 }
 
-/** The city of the bar's time zone, for a location left on Auto: looked up once, then kept. Null when it has none. */
+/** The city of the bar's time zone, for a location left on Auto. Null when the zone is no city. */
 export async function zonePlace(): Promise<Place | null> {
   const { name } = await device.TimeTimezoneGet();
-  if (!name) return null;
-  const known = ZONE_PLACES[name];
-  if (known === null) return null;
-  if (known !== undefined) return { name, lat: known[0], lon: known[1] };
+  const position = cityPosition(name ?? "");
+  return name && position !== null ? { name, ...position } : null;
+}
 
-  const stored = localStorage.getItem(PLACE_KEY);
-  if (stored !== null) {
-    try {
-      const place = JSON.parse(stored) as Place;
-      if (place.name === name && typeof place.lat === "number" && typeof place.lon === "number") return place;
-    } catch {
-      // Not readable: looked up again.
-    }
+/** The bar's Wi-Fi is not connected. False as well when the bar does not say. */
+export async function wifiOff(): Promise<boolean> {
+  try {
+    const { state } = await device.WifiStatusGet();
+    return state !== undefined && state !== "connected";
+  } catch {
+    return false;
   }
-  const answer = (await getJson(`https://geocoding-api.open-meteo.com/v1/search?count=1&name=${encodeURIComponent(name)}`)) as {
-    results?: Array<{ latitude: number; longitude: number }>;
-  };
-  const found = answer.results?.[0];
-  if (found === undefined) return null;
-  const place = { name, lat: found.latitude, lon: found.longitude };
-  localStorage.setItem(PLACE_KEY, JSON.stringify(place));
-  return place;
 }
 
 /** Open-Meteo's weather codes (WMO 4677), with haze and wind worked out from how far one can see and the gusts. */
