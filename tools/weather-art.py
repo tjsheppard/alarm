@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the weather scenes into src/animations and the two signs of the strip into src/images. Needs nothing but Python: python3 tools/weather-art.py
+"""Draws the weather scenes into src/animations. Needs nothing but Python: python3 tools/weather-art.py
 
 The bar plays an animation by itself, many times faster than the app could draw it. So each scene is one whole animation: it moves
 for 5 seconds, slows down over 4 more, and ends on the picture it began with, where the bar leaves it standing. A scene whose sun,
@@ -10,10 +10,11 @@ import math
 import os
 import random
 import struct
-import zlib
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 W, H = 72, 16
+# How far the light of a bolt reaches, in pixels.
+BOLT_GLOW = 6
 
 
 def rgba(color):
@@ -68,12 +69,6 @@ class Picture:
             for i in range(other.w):
                 self.dot(x + i, y + j, other.px[j][i])
 
-    def save(self, name):
-        raw = b"".join(b"\0" + b"".join(bytes(p) for p in row) for row in self.px)
-        chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
-        head = struct.pack(">IIBBBBB", self.w, self.h, 8, 6, 0, 0, 0)
-        with open(os.path.join(SRC, "images", name + ".png"), "wb") as f:
-            f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
 BLACK = (0, 0, 0, 255)
@@ -161,24 +156,13 @@ def moon():
     PICTURES["moon"] = p
 
 
-def icon(name, rows):
-    """A small sign for the strip along the bottom, with the dark edge the information has over a background."""
-    p = Picture(len(rows[0]) + 2, len(rows) + 2)
-    lit = [(x + 1, y + 1) for y, row in enumerate(rows) for x, c in enumerate(row) if c == "#"]
-    for x, y in {(x + dx, y + dy) for x, y in lit for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))} - set(lit):
-        p.dot(x, y, (0, 0, 0, 150))
-    for x, y in lit:
-        p.dot(x, y, rgba("#FFE9C0FF"))
-    p.save("icon_" + name)
-
-
 def draw_pictures():
     PICTURES["day"] = scene("#1E6FD060", "#59B4FF50")
     disc("sun", "#FFD050FF", "#FFF0A080")
     glow = Picture(21, H)
     glow.glow(10, 6, 4, 10, "#FFC04A90")
     PICTURES["glow"] = glow
-    night = scene("#060A1EFF", "#101840C0")
+    night = scene("#0C1434FF", "#1C2A66E0")
     for x, y in STARS[::2]:
         night.dot(x, y, rgba("#FFFFFF90"))
     PICTURES["night"] = night
@@ -192,7 +176,7 @@ def draw_pictures():
     PICTURES["cloud_night"] = cloud("#5A6484F4", "#343C5CF4")
     PICTURES["cloud_light"] = cloud("#8A94A8F0", "#5A6478F0")
     PICTURES["cloud_dark"] = cloud("#5C6476F0", "#3C4456F0")
-    PICTURES["cloudy"] = scene("#5A667848", "#8A94A848")
+    PICTURES["cloudy"] = scene("#5A667868", "#8A94A860")
 
     PICTURES["haze"] = scene("#C08A4038", "#D8A86078")
     disc("haze_sun", "#FFC87098")
@@ -207,7 +191,7 @@ def draw_pictures():
     bands("wind_slow", [(34, 7, 16, 1, "#D8ECFF60"), (60, 1, 14, 1, "#D8ECFF60"), (10, 0, 14, 1, "#D8ECFF50"), (34, 11, 12, 1, "#D8ECFF50")])
 
     PICTURES["drizzle"] = scene("#30405050", "#40586860")
-    PICTURES["drizzle_night"] = scene("#101A2CFF", "#101C30FF")
+    PICTURES["drizzle_night"] = scene("#1C2E4EFF", "#1E3456FF")
     falling("drops_fine", 22, 1, ["#8CC8FFA0", "#8CC8FF80"], 3)
     falling("drops_night", 18, 1, ["#6C98C890", "#6C98C870"], 5)
 
@@ -221,6 +205,14 @@ def draw_pictures():
     for x, y, w, h in ((3, 0, 2, 3), (2, 3, 2, 3), (1, 6, 5, 1), (3, 7, 2, 3), (2, 10, 2, 2), (1, 12, 1, 2)):
         bolt.box(x, y, w, h, "#FFF080FF")
     PICTURES["bolt"] = bolt
+    # Its light in the air around it, strongest close to it.
+    lit = [(x, y) for y in range(bolt.h) for x in range(bolt.w) if bolt.px[y][x][3]]
+    shine = Picture(bolt.w + 2 * BOLT_GLOW, H)
+    for y in range(shine.h):
+        for x in range(shine.w):
+            near = min(((x - BOLT_GLOW - i) ** 2 + (y - j) ** 2) ** 0.5 for i, j in lit)
+            shine.dot(x, y, rgba("#FFE89000")[:3] + (round(0x88 * max(0, 1 - near / (BOLT_GLOW + 1)) ** 1.6),))
+    PICTURES["bolt_glow"] = shine
 
     PICTURES["snow"] = scene("#38486058", "#60789870")
     falling("flakes", 26, 1, ["#FFFFFFD0", "#FFFFFF80", "#FFFFFFB0"], 13)
@@ -261,7 +253,7 @@ SCENES = {
     "drizzle": ("drizzle", [falls("drops_fine", 2)]),
     "rain": ("rain", [falls("drops", 6)]),
     "heavy_rain": ("heavy_rain", [falls("drops_heavy", 10)]),
-    "storm": ("storm", [falls("drops", 7), rests("bolt", 37, light="strike", loose=True)]),
+    "storm": ("storm", [falls("drops", 7), rests("bolt_glow", 37 - BOLT_GLOW, light="afterglow", loose=True), rests("bolt", 37, light="strike", loose=True)]),
     "snow": ("snow", [falls("flakes", 1, 1.4)]),
     "heavy_snow": ("heavy_snow", [falls("flakes", 2, 1.4), falls("flakes_big", 3, 2)]),
     "sleet": ("sleet", [falls("drops", 5), falls("flakes_few", 2, 1.2)]),
@@ -271,10 +263,13 @@ SCENES = {
 }
 # Everything in a scene ends a loop where it began: LOOP seconds at full speed, of which the last part is slowed down over SLOW.
 FPS, LOOP, SLOW = 12, 7, 4
-# How far what is loose moves right when the time is in the middle, and to leave a rising or setting sun in sight.
-MIDDLE_X, CLEAR_OF_SUN_X = 21, 9
+# How far what is loose moves right when the time is on the left, when it is in the middle, and to leave a rising or setting sun in sight.
+LEFT_X, MIDDLE_X, CLEAR_OF_SUN_X = 1, 21, 10
 # When lightning shows, in seconds of the loop. The last strike stays while the scene stands still.
 STRIKES = [(0, 0.25), (0.8, 0.9), (1.05, 1.3), (3.3, 3.38), (3.5, 3.8), (6.2, LOOP)]
+
+# Its glow fades away within this many seconds.
+AFTERGLOW = 0.35
 
 
 def phases():
@@ -309,6 +304,9 @@ def frame(scene, phase, loose_x, front):
                 opacity = 100 - 5 * round(7 * (1 - math.cos(6 * math.pi * part)))
             if layer["light"] == "strike" and not any(a <= phase < b for a, b in STRIKES):
                 opacity = 0
+            if layer["light"] == "afterglow":
+                since = min(0 if a <= phase < b else phase - b if phase >= b else LOOP for a, b in STRIKES)
+                opacity = max(0, 100 - round(100 * since / AFTERGLOW))
             faded = Picture(picture.w, picture.h)
             faded.px = [[c[:3] + (round(c[3] * opacity / 100),) for c in row] for row in picture.px]
             p.paste(faded, layer["x"] + swing(layer["drift"], 1) + (loose_x if layer["loose"] else 0), layer["y"])
@@ -365,13 +363,10 @@ def save_animation(name, frames, clear):
 
 
 def main():
-    for folder in ("animations", "images"):
-        os.makedirs(os.path.join(SRC, folder), exist_ok=True)
-    icon("cloud", ["...##....", "..#####..", ".########", "#########", ".#######."])
-    icon("light", ["..#.#.#..", "...###...", "..#####..", "...###...", "..#.#.#.."])
+    os.makedirs(os.path.join(SRC, "animations"), exist_ok=True)
     draw_pictures()
     for name, (_, layers) in SCENES.items():
-        save_animation(name, [frame(name, phase, 0, False) for phase in phases()], False)
+        save_animation(name, [frame(name, phase, LEFT_X, False) for phase in phases()], False)
         if any(layer.get("loose") for layer in layers):
             save_animation(name + "_mid", [frame(name, phase, MIDDLE_X, False) for phase in phases()], False)
         if not all(layer.get("far") for layer in layers):

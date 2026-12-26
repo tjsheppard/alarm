@@ -174,6 +174,9 @@ When in doubt, choose the cheaper option: a slower refresh, fewer requests, less
 
 - The screen is 72×16 pixels. This app places every element by `x`, `y` and `align` and sends them through `Screen` in `src/main.ts`, which sends only what changed. It does not use `render()` or `device` from `@busy-app/busy-lib`: a real bar takes seconds to read that much code when the app opens. Take only types from the library, and use `get`, `post` and `del` from `@shared/device`.
 - The emulator is many times faster than a real bar. Before calling something smooth or quick, time it on a bar.
+- Movement on the front display goes through `glideTo` in `src/main.ts`. Each step sends only the elements that move, so keep them few: a real bar takes about 25 ms for a step and 4 ms more for each element.
+- A real bar draws a new element on top of all others for a moment, whatever its `z_index`; the emulator does not show that. `Screen` first adds what belongs behind the information out of sight. To check for flashes, read a bar's `GET /api/screen?display=0` over and over while something moves.
+- The app's own code is slow on a bar too: writing one element out as JSON takes several milliseconds, and `Map` and `WeakMap` look entries up one by one. Reuse elements that did not change. The heap is 256 KiB because, timed on a bar, slides start sooner with it than with 192.
 - Give every element a stable `id`. The device replaces elements with the same id, so only changed elements need to be sent.
 - `Screen` removes elements that are no longer in the picture. Let the bar play movement by itself with an `.anim` element where possible; it plays again only as a new element.
 - `priority` is 1–100. Keep it at 50 unless the app deliberately needs to take the screen from another one.

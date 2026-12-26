@@ -9,4 +9,4 @@ The 18 sounds are not covered by the MIT license of this app. They come from the
 ffmpeg -i sounds/X.ogg -t 5 -af afade=t=out:st=4.7:d=0.3 -ar 44100 -ac 1 -f s16le -acodec pcm_s16le src/sounds/X.snd
 ```
 
-To add a sound, convert it like this, then add its name to `CUSTOM_SOUNDS` in `src/main.ts` and to the options of `sound` in `src/appmeta/settings.json`. If it is shorter than 5 seconds, add its length to `SOUND_SECONDS` in `src/main.ts` too.
+To add a sound, convert it like this, then add its name to `CUSTOM_SOUNDS` in `src/main.ts`. If it is shorter than 5 seconds, add its length to `SOUND_SECONDS` in `src/main.ts` too.

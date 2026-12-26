@@ -68,6 +68,12 @@ export async function loadWeather(place: Place, unit: "C" | "F"): Promise<Weathe
   };
 }
 
+/** The same in one short word, where there is no room for more. */
+export const WEATHER_WORDS: Record<WeatherKind, string> = {
+  clear: "CLEAR", partly: "CLOUDY", cloudy: "CLOUDY", haze: "HAZE", fog: "FOG", windy: "WINDY", drizzle: "DRIZZLE", rain: "RAIN",
+  heavy_rain: "RAIN", storm: "STORM", snow: "SNOW", heavy_snow: "SNOW", sleet: "SLEET",
+};
+
 export const WEATHER_NAMES: Record<WeatherKind, string> = {
   clear: "Clear",
   partly: "Partly cloudy",

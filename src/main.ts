@@ -1,16 +1,18 @@
 import { del, get, post, type Element } from "@shared/device";
 import { loadValues } from "@shared/settings";
 import { sunEventBetween, type SunEvent } from "@shared/sun";
-import { loadWeather, sceneFile, wifiOff, zonePlace, SCENE_MS, WEATHER_NAMES, type Place, type Weather } from "@shared/weather";
+import { loadWeather, sceneFile, wifiOff, zonePlace, SCENE_MS, WEATHER_NAMES, WEATHER_WORDS, type Place, type Weather } from "@shared/weather";
 import manifest from "./appmeta/manifest.json";
 
 const APP = manifest.id;
 const STORE_KEY = "alarm";
 const SOUND_KEY = "sound";
 const VIEW_KEY = "view";
-const CLOCK_KEY = "clock";
 const BACKGROUND_KEY = "background";
-const BRIGHTNESS_KEY = "brightness_before";
+const BRIGHTNESS_KEY = "brightness";
+const BRIGHTNESS_BEFORE_KEY = "brightness_before";
+const VOLUME_KEY = "volume";
+const VOLUME_BEFORE_KEY = "volume_before";
 
 const MINUTE_MS = 60000;
 // Longest wait between checks while armed: the clock can step when it syncs, so never sleep through more than this.
@@ -18,32 +20,42 @@ const MAX_WAIT_MS = 30000;
 const RING_REPEAT_S = 5;
 const RING_GIVE_UP_MS = 10 * MINUTE_MS;
 const FX_MS = 600;
-// Time between two pictures of what the app moves itself. The bar needs about as long for one, so nothing piles up.
-const FRAME_MS = 40;
+// Shortest time between two steps of something moving. The bar needs a little longer for one.
+const FRAME_MS = 25;
+const GLIDE_MS = 450;
+// Outlines, the scene and the back display wait this long after something has moved: turned again meanwhile, the bar has nothing else to do.
+const SETTLE_MS = 60;
+// The first step is already some way along, so that something moves as soon as the wheel is turned.
+const HEAD_START_MS = 40;
 
 // Warm and dim: easy on the eyes in a dark bedroom.
 const AMBER = "#FF9A3CFF";
 const AMBER_DIM = "#FF9A3CA0";
 const WAKE = "#FFE9C0FF";
 const WAKE_DIM = "#FFE9C0A0";
+// The alarm time and the temperature next to the time.
+const ALARM_INK = "#FFB48AFF";
+const WEATHER_INK = "#B9C6D2FF";
+// Room for a tiny AM or PM and the gap before it.
+const HALF_WIDTH = 11;
 const GRAY_BRIGHT = "#FFFFFFFF";
 const GRAY_DIM = "#FFFFFF90";
 
-type Mode = "welcome" | "clock" | "sound" | "set" | "armed" | "ringing";
+type Mode = "sound" | "set" | "armed" | "ringing";
 /** Times as 19:30 or as 7:30 PM. */
 type Clock = "24" | "12";
-/** The clock question of the first start: an invitation to turn the wheel, the two styles, "Saved". */
-type ClockPhase = "title" | "browse" | "saved";
 /** The information on the armed screen: the time alone, with the alarm time, the temperature, or the next sunrise or sunset. The background is chosen apart from it. */
 type View = "time" | "both" | "degrees" | "sun";
-/** What the wheel does while an alarm is on; OK goes from one to the next. */
-type Dial = "info" | "background" | "brightness";
+/** What the wheel does while an alarm is on: it turns through the information, through the quick settings, or changes the one in view. */
+type Dial = "info" | "choose" | "change";
+/** The quick settings, in the order of their dots. */
+type Knob = "brightness" | "volume" | "sound" | "background";
 /** The bar's own brightness, in percent or left to its light sensor. */
 type Brightness = number | "auto";
-/** A sunrise or sunset on its way across the sun's view: it nears its moment from `from` on, and has drifted out of sight at `gone`. */
+/** The sunrise or sunset the information names, looked for from `from` on. At `gone` the next one takes its place, unless it is the last. */
 type SunPath = { event: SunEvent; from: number; gone: number; last: boolean };
-/** The Sounds screen: an invitation to turn the wheel, the sounds, "Saved", and the first time how to change things later, in two notes. */
-type SoundPhase = "title" | "browse" | "saved" | "note" | "settings";
+/** The Sounds screen: an invitation to turn the wheel, the sounds, "Saved". */
+type SoundPhase = "title" | "browse" | "saved";
 
 type Settings = {
   /** The city chosen in the settings, or null on Auto: the one of the bar's time zone then. */
@@ -51,10 +63,7 @@ type Settings = {
   /** The unit of the temperature, or null with the weather turned off. */
   weather: "C" | "F" | null;
   snoozeMinutes: number;
-  /** The sound fixed in the settings, or null when it is chosen on the Sounds screen. */
-  sound: string | null;
-  /** The clock style fixed in the settings, or null when it is the one chosen at the first start. */
-  clock: Clock | null;
+  clock: Clock;
   progressBar: boolean;
 };
 
@@ -69,37 +78,49 @@ const PULSE_MS = 400;
 // A sound plays by itself once the wheel has rested on it this long, so a quick spin stays silent.
 const AUTOPLAY_MS = 500;
 const SAVED_MS = 1200;
-const NOTE_MS = 5000;
-const WELCOME_MS = 2500;
-// An evening time, so the two clock styles look as different as they can.
-const CLOCK_EXAMPLE = 19 * 60 + 30;
-// The dial drawn on the titles of the clock question and the Sounds screen turns a step at a time, and rests after a minute with nobody there.
+// The dial drawn on the title of the Sounds screen turns a step at a time, and rests after a minute with nobody there.
 const DIAL_STEP_MS = 110;
 const DIAL_STEPS = 12;
 const DIAL_MAX_STEPS = 540;
 const SCREEN_WIDTH = 72;
-// The armed screen's views: the time alone in the middle, or on the left with something next to it, over a background that is
-// black, the weather, or a sunrise or sunset with the weather in front of it.
-const SUN_X = 36;
+// What is at the left or right edge stays this far away from it. On the right, the fonts leave as much by themselves.
+const MARGIN = 1;
+// The armed screen's information: the time alone in the middle, or on the left with something next to it. Behind it is black, the
+// weather, or, while the sun rises or sets, its sky with the weather in front of it.
 const SUN_SIZE = 11;
+// The sun stands next to the time: on the right of it, or in the gap when the time is on the left.
+const SUN_X = { mid: 58, left: 35 };
 const HORIZON_Y = 13;
-// On black, the horizon is only drawn below the sun, and the sun stays in sight at the edge: nothing else tells the two apart.
-const SHORT_HORIZON_X = 33;
-const SHORT_HORIZON_WIDTH = 17;
-// How long the sun takes to rise or set into its place when its view opens.
-const SUN_ENTER_MS = 1000;
+// The sky glows from this long before a sunrise or sunset until this long after it.
+const GLOW_MS = 30 * MINUTE_MS;
+// How far things come from, or go to, next to the time.
+const BESIDE_WIDTH = 38;
+const SCREEN_HEIGHT = 16;
 /** Layers of the front display, from the back to the front. */
-const Z = { weather: 1, sky: 2, sun: 3, front: 4, horizon: 5, ground: 6, outline: 7, info: 8, dots: 9, track: 10, fill: 11, effect: 12 };
-// From this strength of the background on, the information has its light color and its full outline.
-const FULL_INK = 0.4;
+const Z = { weather: 1, sky: 2, sun: 3, front: 4, horizon: 5, ground: 6, outline: 7, info: 8, track: 9, fill: 10, value: 11, effect: 12 };
+// From this much of the background's light on, the information has its full outline.
+const FULL_OUTLINE = 0.4;
 const OUTLINE_ALPHA = 150;
+// The sky of a sunrise or sunset has the colors of the words on it, so there the outline is almost black.
+const SKY_OUTLINE_ALPHA = 235;
+const OUTLINE = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 const LEVEL_STEP = 10;
+/** How much of its light the background has at a strength in percent. The eye sees shares, not amounts: less goes with each step down, so each looks like one. */
+const lightOf = (level: number) => Math.pow(level / 100, 1.3);
+// The alarm can be made quiet but not silent.
+const VOLUME_STEP = 10;
 const BRIGHTNESS_STEPS = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 // The wheel goes back to the information when it has not turned for this long.
 const ADJUST_MS = 5000;
-// While the wheel changes the background or the brightness, everything stays in view: the information moves up by this many
-// rows and a strip comes in below it.
+// Longer where a sound plays first.
+const LISTEN_MS = 8000;
+// While the wheel is on the quick settings, everything stays in view: the information moves up by this many rows and a strip comes in
+// below it.
 const LIFT = 3;
+const STRIP_Y = 10;
+const STRIP_HEIGHT = SCREEN_HEIGHT - STRIP_Y;
+// Auto is a place of its own at the end of the brightness.
+const AUTO_WIDTH = 20;
 const WEATHER_REFRESH_MS = 30 * MINUTE_MS;
 const WEATHER_RETRY_MS = 5 * MINUTE_MS;
 // Without Wi-Fi asking costs nothing, and the weather should come soon after the bar is back on it.
@@ -112,21 +133,13 @@ const DOTS_FADE_STEPS = 4;
 const DOTS_FADE_STEP_MS = 120;
 // Clicks of the wheel closer together than this are one turn, so a spin changes the view once.
 const TURN_GAP_MS = 120;
-// How long the sun takes to drift out of sight after its moment, unless the alarm or the next sunrise or sunset comes first.
-const SUN_DRIFT_MS = 60 * MINUTE_MS;
 /**
- * Colors without their alpha; the sky's goes from the first value to the second as the sun drifts off: day breaks, night falls.
- * The middle of the sun, in rows: `enter` is where it comes from when the view opens, then `start`, `moment` and `end` through the wait.
+ * Colors without their alpha; the sky's goes from the first value to the second after the moment: day breaks, night falls.
+ * The middle of the sun, in rows, as the glow begins, at the moment itself, and as it ends.
  */
 const SUN_LOOKS = {
-  sunrise: {
-    skyTop: "#FF5F8A", skyBottom: "#FFC04A", topAlpha: [72, 150], bottomAlpha: [208, 208],
-    sun: "#FFF0A0", ink: "#FFF4D0", horizon: "#FFD070", enter: 18, start: 15, moment: 9, end: -6,
-  },
-  sunset: {
-    skyTop: "#5A32C8", skyBottom: "#FF3A1C", topAlpha: [128, 80], bottomAlpha: [208, 56],
-    sun: "#FF8A2A", ink: "#FFE0C0", horizon: "#FF5A30", enter: -6, start: 5, moment: 12, end: 18,
-  },
+  sunrise: { skyTop: "#FF5F8A", skyBottom: "#FFA83A", topAlpha: [72, 150], bottomAlpha: [176, 176], sun: "#FFF0A0", ink: "#FFE070", horizon: "#FFD070", start: 19, moment: 11, end: -6 },
+  sunset: { skyTop: "#5A32C8", skyBottom: "#FF3A1C", topAlpha: [128, 80], bottomAlpha: [160, 56], sun: "#FF8A2A", ink: "#FF7A4A", horizon: "#FF5A30", start: -6, moment: 11, end: 19 },
 };
 const DEFAULT_SOUND = "Awaken";
 const soundIndex = (id: string) => CUSTOM_SOUNDS.indexOf(id);
@@ -161,8 +174,6 @@ const mix = (a: string, b: string, t: number) =>
   `#${[1, 3, 5].map((i) => alphaHex(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t)).join("")}`;
 /** Width of a time in the extra_large font: digits are 7 px wide, a 1 only 4, the colon 2, with a pixel between them. */
 const timeWidth = (time: string) => 6 + time.replace(":", "").split("").reduce((sum, digit) => sum + (digit === "1" ? 4 : 7), 0);
-/** Width of the small AM or PM next to a time, its gap included. */
-const halfWidth = () => (clock === "12" ? 6 : 0);
 
 const report = (err: unknown) => console.error(`${APP}: ${err instanceof Error ? err.message : String(err)}`);
 
@@ -197,10 +208,7 @@ function readSettings(values: Record<string, unknown> | null): Settings {
     place: typeof loc?.lat === "number" && typeof loc.lon === "number" ? { name: String(loc.name ?? "").split(",")[0], lat: loc.lat, lon: loc.lon } : null,
     weather: values?.weather === "off" ? null : values?.weather === "fahrenheit" ? "F" : "C",
     snoozeMinutes: snooze >= 1 && snooze <= 30 ? Math.round(snooze) : 9,
-    // "app", the setting's default, is no sound's name.
-    sound: typeof values?.sound === "string" && isKnownSound(values.sound) ? values.sound : null,
-    // "app" here too: the style chosen at the first start.
-    clock: values?.clock === "24" || values?.clock === "12" ? values.clock : null,
+    clock: values?.clock === "12" ? "12" : "24",
     progressBar: values?.progress_bar !== false,
   };
 }
@@ -221,16 +229,16 @@ function loadStoredAlarm(): number {
   return currentMinutes();
 }
 
-/** The sound chosen on the Sounds screen, or null when none has been chosen yet. */
+/** The sound chosen in the app, or null when none has been chosen yet. */
 function loadStoredSound(): string | null {
   const stored = localStorage.getItem(SOUND_KEY);
   return stored !== null && isKnownSound(stored) ? stored : null;
 }
 
-/** The clock style chosen at the first start, or null when it has not been asked yet. */
-function loadStoredClock(): Clock | null {
-  const stored = localStorage.getItem(CLOCK_KEY);
-  return stored === "24" || stored === "12" ? stored : null;
+/** The alarm's own volume in percent, or null while it still is the bar's. */
+function loadStoredVolume(): number | null {
+  const stored = Number(localStorage.getItem(VOLUME_KEY) ?? 0);
+  return stored >= VOLUME_STEP && stored <= 100 ? stored : null;
 }
 
 /** The background's strength in percent, chosen with the wheel; black until then. */
@@ -247,13 +255,67 @@ const KEEP_ALIVE = DISPLAYS.map(
   (display) =>
     ({ id: `keep_${display}`, type: "rectangle", x: 0, y: 0, width: 1, height: 1, fill: "solid", fill_colors: ["#00000000"], border_width: 0, z_index: 0, display }) as Element,
 );
+/**
+ * What comes before and after an element's place, written out as JSON. Writing takes a real bar long, so it is done once for each
+ * element and kept with it, where a copy does not take it along. A map would be slow: the bar's engine searches those from the start.
+ */
+const halvesOf = (element: Element): [string, string] => {
+  const known = (element as { halves?: [string, string] }).halves;
+  if (known) return known;
+  const text = JSON.stringify(element);
+  const from = text.indexOf('"x":');
+  const made: [string, string] = [text.slice(0, from), text.slice(text.indexOf(",", text.indexOf('"y":', from)))];
+  Object.defineProperty(element, "halves", { value: made });
+  return made;
+};
+/** An element as JSON. */
+const written = (element: Element): string => {
+  const [before, after] = halvesOf(element);
+  return `${before}"x":${element.x ?? 0},"y":${element.y ?? 0}${after}`;
+};
+/** The same element at another place. */
+const moved = (element: Element, x: number, y: number): Element => {
+  const there = { ...element, x, y } as Element;
+  Object.defineProperty(there, "halves", { value: halvesOf(element) });
+  return there;
+};
+/** The same as `written`, but out of sight. */
+const unseen = (element: Element): string => {
+  const { color, fill_colors, opacity } = element as { color?: string; fill_colors?: string[]; opacity?: number };
+  let text = written(element);
+  for (const each of [color, ...(fill_colors ?? [])]) if (each) text = text.split(`"${each}"`).join(`"${each.slice(0, 7)}00"`);
+  return element.type === "animation" ? text.split(`"opacity":${opacity}`).join('"opacity":0') : text;
+};
 /** An element on a display, as it was sent, and in which picture it was last part of. */
-type Shown = { element: Element; text: string; picture: number };
+type Shown = { element: Element | null; text: string; picture: number };
+/** Something moving on the front display for `ms`, on its way to the picture that `make` makes. */
+type Glide = {
+  ms: number;
+  /** When its first step was sent; null until then. */
+  since: number | null;
+  make: () => Element[];
+  /** What moves, as JSON, `p` of the way, from 0 to 1. */
+  step: (p: number) => string;
+  ids: string[];
+  /** The same as elements, when they take the place of what the picture has; null when they come on top of the picture. */
+  at: ((p: number) => Element[]) | null;
+  /** Elements to take away and to add once it moves. */
+  gone: string[];
+  added: (() => Element[]) | null;
+  /** What moved and stays, as the picture has it. */
+  arrived: Element[] | null;
+};
 
 /**
  * Draws to the bar, sending only what changed since the last picture and keeping one request on its way. It is given what makes a
  * picture, not the picture: when the wheel turns faster than the bar draws, only the latest one is made at all. The front display
  * goes first, and the back one waits while there is something newer for the front.
+ *
+ * The bar cannot move an element by itself. While something glides, only the elements that move are sent, over and over: that is
+ * quick enough to look smooth, as long as they are few. Everything else that changed waits until they are there.
+ *
+ * The bar puts a new element on top of all others for a moment, whatever its layer, and may show that. So what belongs behind the
+ * information is first added out of sight.
  */
 class Screen {
   private shown = { front: new Map<string, Shown>(), back: new Map<string, Shown>() };
@@ -263,8 +325,29 @@ class Screen {
   // Displays that have to be sent whole.
   private wiped = { front: false, back: false };
   private lost = false;
+  private glide: Glide | null = null;
+  private wake: (() => void) | null = null;
 
-  /** Sends everything with the next picture: firmware 1.3 clears an app's screen by itself on a short Back. */
+  /** Moves something. With null, or once another screen is shown, it stops. */
+  move(glide: Glide | null): void {
+    this.glide = glide;
+    if (glide !== null) this.show(glide.make);
+  }
+
+  private progress(glide: Glide): number {
+    const passed = glide.since === null ? 0 : Date.now() - glide.since;
+    // A clock that stepped back would otherwise hold it.
+    return passed < 0 ? 1 : passed / glide.ms;
+  }
+
+  /** What moves to its place in the picture, where it is by now, or null when nothing does. */
+  moving(): Element[] | null {
+    if (this.glide === null || this.glide.at === null) return null;
+    const p = this.progress(this.glide);
+    return p < 1 ? this.glide.at(p) : null;
+  }
+
+  /** Sends everything with the next picture, for when the bar has cleared the screen. */
   resend(): void {
     this.wiped = { front: true, back: true };
   }
@@ -272,6 +355,8 @@ class Screen {
   /** No elements take the app off the screen; anything else keeps an invisible dot on each display with it. */
   show(make: () => Element[]): void {
     this.make = make;
+    if (this.glide !== null && this.glide.make !== make) this.glide = null;
+    this.wake?.();
     if (!this.busy) void this.flush();
   }
 
@@ -279,7 +364,12 @@ class Screen {
     this.busy = true;
     try {
       while (this.make !== null) {
-        const elements = this.make();
+        if (this.glide !== null && this.glide.at !== null && !this.lost && !this.wiped.front) {
+          await this.run(this.glide);
+          continue;
+        }
+        const make = this.make;
+        const elements = make();
         this.make = null;
         if (elements.length > 0) elements.push(...KEEP_ALIVE);
         this.picture += 1;
@@ -289,23 +379,72 @@ class Screen {
           this.resend();
         }
         await this.draw("front", elements);
-        if (this.make === null) await this.draw("back", elements);
+        if (this.glide !== null) await this.run(this.glide);
+        else if (this.make === null) await this.draw("back", elements);
       }
     } catch (err) {
       // The bar may have missed part of the picture: start over with the next one.
       this.shown.front.clear();
       this.shown.back.clear();
       this.lost = true;
+      this.glide = null;
       report(err);
     } finally {
       this.busy = false;
     }
   }
 
-  private async draw(display: "front" | "back", elements: Element[]): Promise<void> {
+  /** Sends one step after another until everything is there, or something else is to be shown. The picture itself is still to be drawn then. */
+  private async run(glide: Glide): Promise<void> {
+    const shown = this.shown.front;
+    glide.since = Date.now() - HEAD_START_MS;
+    // What moves goes first, and what has to go right after it.
+    const gone = glide.gone.filter((id) => shown.delete(id));
+    const sent = this.post([glide.step(HEAD_START_MS / glide.ms)]);
+    // Not waited for: the bar gets to it between two steps.
+    const cleared = gone.length === 0 ? null : del("display/draw", { application_name: APP, element_ids: gone }).catch(() => this.resend());
+    await sent;
+    for (let step = 1; this.glide === glide; step += 1) {
+      const began = Date.now();
+      const p = this.progress(glide);
+      if (p >= 1) break;
+      await this.post([...(step === 2 && glide.added !== null ? this.changes("front", glide.added()) : []), glide.step(p)]);
+      const rest = FRAME_MS - (Date.now() - began);
+      if (rest > 0) await new Promise<void>((done) => setTimeout(done, rest));
+    }
+    await cleared;
+    // Where they were last is not written down unless they have arrived: the picture sends them again.
+    glide.ids.forEach((id) => shown.set(id, { element: null, text: "", picture: this.picture }));
+    if (this.glide === glide) {
+      await this.post([glide.step(1)]);
+      if (glide.arrived !== null) this.changes("front", glide.arrived);
+      const until = Date.now() + SETTLE_MS;
+      if (glide.at !== null) await this.rest(glide, until);
+    }
+    if (this.glide === glide) {
+      this.glide = null;
+      this.make = glide.make;
+    }
+  }
+
+  /** Waits for as long as nothing else is to be shown. */
+  private async rest(glide: Glide, until: number): Promise<void> {
+    for (let left = SETTLE_MS; this.glide === glide && left > 0 && left <= SETTLE_MS; left = until - Date.now()) {
+      await new Promise<void>((done) => {
+        const timer = setTimeout(done, left);
+        this.wake = () => {
+          clearTimeout(timer);
+          done();
+        };
+      });
+      this.wake = null;
+    }
+  }
+
+  /** The elements that are not on the display as they are here. Marks all of them as part of the picture. */
+  private changes(display: "front" | "back", elements: Element[]): string[] {
     const shown = this.shown[display];
-    const all = () => Array.from(shown.values(), ({ text }) => text);
-    let changed: string[] = [];
+    const changed: string[] = [];
     for (const element of elements) {
       if (element.display !== display) continue;
       const before = shown.get(element.id);
@@ -314,14 +453,27 @@ class Screen {
         before.picture = this.picture;
         continue;
       }
-      const text = JSON.stringify(element);
+      const text = written(element);
       if (before?.text !== text) changed.push(text);
       shown.set(element.id, { element, text, picture: this.picture });
     }
+    return changed;
+  }
+
+  private async draw(display: "front" | "back", elements: Element[]): Promise<void> {
+    const shown = this.shown[display];
+    const all = () => Array.from(shown.values(), ({ text }) => text);
+    if (display === "front" && shown.size > 0 && !this.wiped.front) {
+      await this.post(elements.filter((each) => each.display === display && !shown.has(each.id) && (each.z_index ?? 0) > 0 && (each.z_index ?? 0) < Z.info).map(unseen));
+    }
+    let changed = this.changes(display, elements);
     const removed: string[] = [];
     shown.forEach((each, id) => {
       if (each.picture !== this.picture) removed.push(id);
     });
+    // A scene makes way for the next one right after that has come into sight: the two together are brighter than either.
+    const old = removed.flatMap((id) => shown.get(id)?.element ?? []).filter(({ type }) => type === "animation");
+    changed.splice(changed.findIndex((text) => text.includes('"type":"animation"')) + 1, 0, ...old.map(unseen));
     removed.forEach((id) => shown.delete(id));
 
     if (this.wiped[display]) changed = all();
@@ -364,7 +516,7 @@ function box(id: string, x: number, y: number, width: number, height: number, z:
 
 function main(): void {
   const screen = new Screen();
-  let settings: Settings = { place: null, weather: null, snoozeMinutes: 9, sound: null, clock: null, progressBar: true };
+  let settings: Settings = { place: null, weather: null, snoozeMinutes: 9, clock: "24", progressBar: true };
   let alarmSound = DEFAULT_SOUND;
 
   let mode: Mode = "set";
@@ -391,6 +543,7 @@ function main(): void {
   let lastTurn = 0;
   let arming = false;
   let dial: Dial = "info";
+  let knob: Knob = "brightness";
   let adjustTimer: ReturnType<typeof setTimeout> | null = null;
   // The background's strength, from 0 (black) to 100.
   let level = 0;
@@ -400,23 +553,30 @@ function main(): void {
   let brightnessWanted: Brightness | null = null;
   let brightnessBusy = false;
   let brightnessBefore: Brightness | null = null;
+  // The brightness chosen for while an alarm is on, or null while it still is the bar's.
+  let brightnessOwn: Brightness | null = null;
+  let brightnessSaved = true;
+  // The alarm's own volume, the one the bar is set to as far as it is known, and what that was before the alarm changed it.
+  let volume: number | null = null;
+  let volumeNow: number | null = null;
+  let volumeBefore: number | null = null;
+  let volumeSaved = true;
+  let soundSaved = true;
+  // Requests about sound go one after another, so a sound never starts before its volume is set or after it was stopped.
+  let audio: Promise<void> = Promise.resolve();
   let view: View = "time";
   let viewSaved = true;
-  // Since when the sun is on its way into its view, and the timer that moves it there.
-  let sunSince = 0;
-  let sunTimer: ReturnType<typeof setTimeout> | null = null;
+  // The sunrise or sunset that lights the sky right now, and the minute it was looked for.
+  let glow: SunEvent | null = null;
+  let glowMinute = 0;
   // Steps of light left in the dots: all of them while they show, 0 when they are gone.
   let dotsLight = 0;
   let dotsTimer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
+  // Firmware 1.3 takes an app's picture away by itself on a short Back.
+  let backClears = true;
   let soundCursor = 0;
   let soundPhase: SoundPhase = "title";
-  let clockPhase: ClockPhase = "title";
-  // The first start asks for the clock style and the sound; with both to ask, the questions are numbered.
-  let numbered = false;
-  // Until a sound has been chosen, the app does not go on from the Sounds screen.
-  let firstRun = false;
-  let noteNext = false;
   let dialStep = 0;
   let dialTimer: ReturnType<typeof setInterval> | null = null;
   let previewing = false;
@@ -429,14 +589,20 @@ function main(): void {
   /** Writing takes the bar a while, so it waits until the wheel has come to rest. */
   const saveChoices = () => {
     if (!levelSaved) localStorage.setItem(BACKGROUND_KEY, String(level));
+    if (!brightnessSaved && brightnessOwn !== null) localStorage.setItem(BRIGHTNESS_KEY, String(brightnessOwn));
     if (!viewSaved) localStorage.setItem(VIEW_KEY, view);
+    if (!volumeSaved && volume !== null) localStorage.setItem(VOLUME_KEY, String(volume));
+    if (!soundSaved) localStorage.setItem(SOUND_KEY, alarmSound);
     levelSaved = true;
+    brightnessSaved = true;
     viewSaved = true;
+    volumeSaved = true;
+    soundSaved = true;
   };
 
   // Making elements is what takes the app the longest: what still looks the same as last time is not made again.
   const kept = new Map<string, { key: string; elements: Element[] }>();
-  /** The elements of one part of a screen, made only when `key`, everything they depend on, is another than last time. */
+  /** The elements of one part of a screen, or of one view of it, made only when `key`, everything they depend on, is another than last time. */
   const once = (part: string, key: string, make: () => Element[]): Element[] => {
     const last = kept.get(part);
     if (last?.key === key) return last.elements;
@@ -449,26 +615,57 @@ function main(): void {
     if (adjustTimer !== null) clearTimeout(adjustTimer);
     adjustTimer = null;
     dial = "info";
+    knob = "brightness";
     saveChoices();
+    stopPreview();
     if (timer !== null) clearTimeout(timer);
     if (ringTimer !== null) clearInterval(ringTimer);
-    if (sunTimer !== null) clearTimeout(sunTimer);
     if (dotsTimer !== null) clearTimeout(dotsTimer);
+    screen.move(null);
     timer = null;
     ringTimer = null;
-    sunTimer = null;
     dotsTimer = null;
     dotsLight = 0;
   };
 
-  const playSound = (id: string = alarmSound) => {
-    void post("audio/play", { application_name: APP, path: `sounds/${id}.snd` }).catch(report);
+  const inTurn = (work: () => Promise<void>) => {
+    audio = audio.then(work).catch(report);
   };
 
-  const stopSound = () => {
-    // Refused when nothing is playing (the sound may have ended already): nothing to report.
-    void del("audio/play").catch(() => undefined);
+  /** Sets the bar to the alarm's own volume, and remembers what it was. */
+  const useVolume = async (): Promise<void> => {
+    if (volume === null) return;
+    if (volumeBefore === null) {
+      volumeNow = (await get<{ volume: number }>("audio/volume")).volume;
+      if (volumeNow === volume) return;
+      volumeBefore = volumeNow;
+      // Kept over an app that is ended before it can put it back.
+      localStorage.setItem(VOLUME_BEFORE_KEY, String(volumeBefore));
+    }
+    if (volumeNow === volume) return;
+    await post(`audio/volume?volume=${volume}`);
+    volumeNow = volume;
   };
+
+  /** The volume is the whole bar's: it goes back to what it was once the alarm is quiet. */
+  const restoreVolume = () =>
+    inTurn(async () => {
+      if (volumeBefore === null) return;
+      await post(`audio/volume?volume=${volumeBefore}`);
+      volumeNow = volumeBefore;
+      volumeBefore = null;
+      localStorage.removeItem(VOLUME_BEFORE_KEY);
+    });
+
+  const playSound = (id: string = alarmSound) =>
+    inTurn(async () => {
+      // An alarm at the wrong volume is better than none.
+      await useVolume().catch(report);
+      await post("audio/play", { application_name: APP, path: `sounds/${id}.snd` });
+    });
+
+  // Refused when nothing is playing (the sound may have ended already): nothing to report.
+  const stopSound = () => inTurn(() => del("audio/play").catch(() => undefined));
 
   /* ---------- screens ---------- */
 
@@ -513,7 +710,7 @@ function main(): void {
       label("f_left", timeLeft(at, now), "small", AMBER_DIM, 71, 8, "mid_right", "front"),
       label("b_time", fullTimeText(alarmMinutes), "extra_large", GRAY_BRIGHT, 74, 30, "center", "back"),
       label("b_left", `in ${timeLeft(at, now)}`, "normal", GRAY_DIM, 74, 52, "center", "back"),
-      label("b_hint", settings.sound === null ? "Press: start. Hold: sounds." : "Press: start.", "small", GRAY_DIM, 74, 70, "center", "back"),
+      label("b_hint", "Press: start. Hold: sounds.", "small", GRAY_DIM, 74, 70, "center", "back"),
     ];
   };
 
@@ -546,71 +743,21 @@ function main(): void {
     ];
   };
 
-  const welcomeElements = (): Element[] => [
-    label("f_line1", "Welcome!", "small", AMBER, 1, 3, "mid_left", "front"),
-    label("f_line2", "2 questions", "small", AMBER_DIM, 1, 11, "mid_left", "front"),
-    label("b_line1", "Welcome to Alarm", "bold", GRAY_BRIGHT, 74, 34, "center", "back"),
-    label("b_line2", "Two quick questions first.", "small", GRAY_DIM, 74, 54, "center", "back"),
-  ];
-
-  const clockStyleElements = (): Element[] => {
-    if (clockPhase === "title") {
-      return [
-        label("f_line1", numbered ? "1. Choose your" : "Choose your", "small", AMBER, 1, 3, "mid_left", "front"),
-        label("f_line2", "clock style", "small", AMBER, 1, 11, "mid_left", "front"),
-        ...dialElements(),
-        ...(numbered ? [label("b_step", "STEP 1 OF 2", "small", GRAY_DIM, 74, 14, "center", "back")] : []),
-        label("b_line1", "Choose your clock style", "bold", GRAY_BRIGHT, 74, 34, "center", "back"),
-        label("b_line2", "Turn the wheel to compare.", "small", GRAY_DIM, 74, 54, "center", "back"),
-      ];
-    }
-    const saved = clockPhase === "saved";
-    const time = timeText(CLOCK_EXAMPLE);
-    return [
-      label("f_time", time, "extra_large", AMBER, 1, 8, "mid_left", "front"),
-      ...halfElements("f_time", CLOCK_EXAMPLE, AMBER, 3 + timeWidth(time)),
-      label("f_style", saved ? "Saved" : clock === "12" ? "AM/PM" : "24-hour", "small", saved ? WAKE_DIM : AMBER_DIM, 71, 8, "mid_right", "front"),
-      label("b_style_title", "CLOCK STYLE", "small", GRAY_DIM, 74, 12, "center", "back"),
-      label("b_style_time", fullTimeText(CLOCK_EXAMPLE), "extra_large", GRAY_BRIGHT, 74, 38, "center", "back"),
-      label("b_style_name", clock === "12" ? "AM/PM" : "24-hour", "small", GRAY_DIM, 74, 56, "center", "back"),
-      label("b_style_hint", saved ? "Saved." : "OK or Start: choose.", "small", GRAY_DIM, 74, 70, "center", "back"),
-    ];
-  };
-
   const soundElements = (): Element[] => {
     // Opens on a title, not on a sound: a sound's name on the screen always means it is heard.
     if (soundPhase === "title") {
       return [
-        label("f_line1", numbered ? "2. Choose your" : "Choose your", "small", AMBER, 1, 3, "mid_left", "front"),
+        label("f_line1", "Choose your", "small", AMBER, 1, 3, "mid_left", "front"),
         label("f_line2", "sound", "small", AMBER, 1, 11, "mid_left", "front"),
         ...dialElements(),
-        ...(numbered ? [label("b_step", "STEP 2 OF 2", "small", GRAY_DIM, 74, 14, "center", "back")] : []),
         label("b_line1", "Choose your sound", "bold", GRAY_BRIGHT, 74, 34, "center", "back"),
         label("b_line2", "Turn the wheel to listen.", "small", GRAY_DIM, 74, 54, "center", "back"),
-      ];
-    }
-    if (soundPhase === "note") {
-      return [
-        label("f_line1", "Hold OK to", "small", AMBER, 1, 3, "mid_left", "front"),
-        label("f_line2", "change sound", "small", AMBER, 1, 11, "mid_left", "front"),
-        label("b_line1", "To change your sound,", "small", GRAY_BRIGHT, 74, 34, "center", "back"),
-        label("b_line2", "hold OK on the time screen.", "small", GRAY_BRIGHT, 74, 48, "center", "back"),
-      ];
-    }
-    if (soundPhase === "settings") {
-      // The bar's own menu calls an app's settings "Setup".
-      return [
-        label("f_line1", "Clock and sound", "small", AMBER, 1, 3, "mid_left", "front"),
-        label("f_line2", "are in Setup", "small", AMBER, 1, 11, "mid_left", "front"),
-        label("b_line1", "The app's Setup can change", "small", GRAY_BRIGHT, 74, 26, "center", "back"),
-        label("b_line2", "your clock style and sound,", "small", GRAY_BRIGHT, 74, 40, "center", "back"),
-        label("b_line3", "but can't play the sounds.", "small", GRAY_BRIGHT, 74, 54, "center", "back"),
       ];
     }
     const name = CUSTOM_SOUNDS[soundCursor];
     const saved = soundPhase === "saved";
     const position = saved ? "Saved" : `${soundCursor + 1}/${CUSTOM_SOUNDS.length}`;
-    const title = name === alarmSound && !firstRun ? "YOUR ALARM SOUND" : "ALARM SOUND";
+    const title = name === alarmSound ? "YOUR ALARM SOUND" : "ALARM SOUND";
     // While it plays, the name pulses so it is clear the sound belongs to it.
     const bright = !previewing || pulseBright;
     return [
@@ -636,13 +783,12 @@ function main(): void {
     return Math.max(20, Math.ceil(armedAt + (dots / SCREEN_WIDTH) * (target - armedAt) - now));
   };
 
-  /** A one pixel line along the bottom of the front display, filling from left to right as the alarm gets closer. */
+  /** A one pixel line along the bottom of the front display, growing from left to right as the alarm gets closer. */
   const progressBar = (now: number): Element[] => {
     if (!settings.progressBar) return [];
-    return [
-      box("f_track", 0, 15, SCREEN_WIDTH, 1, Z.track, ["#FF9A3C30"]),
-      box("f_fill", 0, 15, litDots(now), 1, Z.fill, ["#FF9A3C48", "#FF9A3CFF"], 0, "gradient_h"),
-    ];
+    const dots = litDots(now);
+    // Always brightest at its end, also when that is all there is of it.
+    return [box("f_fill", 0, 15, dots, 1, Z.fill, dots === 1 ? [AMBER] : ["#FF9A3C48", AMBER], 0, "gradient_h")];
   };
 
   /** The views there are to turn to, in order: the temperature only when it is known, the sun's only when it rises or sets before the alarm. */
@@ -656,183 +802,216 @@ function main(): void {
   /** A view that is not there right now shows the alarm time instead. */
   const viewNow = (wanted: View): View => (viewsNow().includes(wanted) ? wanted : "both");
 
-  /** The part of its path the sun is on, before or after its moment: from which row to which, and between which times. */
-  const sunLeg = (path: SunPath, now: number) => {
-    const look = SUN_LOOKS[path.event.kind];
-    const at = path.event.at;
-    return now < at ? { a: look.start, b: look.moment, t0: path.from, t1: at } : { a: look.moment, b: look.end, t0: at, t1: path.gone };
-  };
+  /** The view on the screen: the chosen one, but the weather while the alarm rings. */
+  const pageNow = (): View => (mode === "ringing" && weather !== null ? "degrees" : viewNow(view));
 
-  /** Time until the sun moves by a row, while it is in view. */
-  const untilSunMoves = (now: number): number => {
-    if (sun === null || view !== "sun") return MAX_WAIT_MS;
-    const { a, b, t0, t1 } = sunLeg(sun, now);
-    if (now >= t1) return MAX_WAIT_MS;
-    const perRow = (t1 - t0) / Math.abs(b - a);
-    const rows = Math.max(0, now - t0) / perRow;
-    return Math.max(20, Math.ceil(Math.min((Math.floor(rows + 0.5) + 0.5 - rows) * perRow, t1 - now)) + 1);
-  };
+  /** The color of the time, without its alpha: from amber on black to cream over the full background, a little with every step. */
+  const inkNow = (): string => mix(AMBER, WAKE, depthNow(Date.now())).slice(0, 7);
 
-  /** A dot for each view in the top left corner, the one of the current view lit. */
+  /** A dot for each thing the wheel turns to, the current one lit, in the color of the time. */
+  const dotRow = (id: string, x: number, y: number, count: number, current: number, light: number): Element[] =>
+    Array.from({ length: count }, (_, i) => box(`${id}${i}`, x + i * 2, y, 1, 1, Z.value, [inkNow() + alphaHex((i === current ? 255 : 96) * light)]));
+
+  /** The information's dots are in the top left corner, the ones of the quick settings in the top right. */
   const dotElements = (): Element[] => {
-    if (dotsLight === 0) return [];
-    const current = viewNow(view);
-    return viewsNow().map((each, i) => {
-      const alpha = ((each === current ? 255 : 96) * dotsLight) / DOTS_FADE_STEPS;
-      return box(`f_dot${i}`, i * 2, 0, 1, 1, Z.dots, [`#FF9A3C${alphaHex(alpha)}`]);
-    });
+    if (dial === "info") return dotsLight === 0 ? [] : dotRow("f_dot", MARGIN, 0, viewsNow().length, viewsNow().indexOf(viewNow(view)), dotsLight / DOTS_FADE_STEPS);
+    const knobs = knobsNow();
+    return dial === "choose" ? dotRow("f_knob", SCREEN_WIDTH - MARGIN + 1 - 2 * knobs.length, 0, knobs.length, knobs.indexOf(knob), 1) : [];
+  };
+
+  const dotsNow = () => once("dots", `${inkNow()} ${dial} ${knob} ${knobsNow().length} ${dotsLight} ${viewNow(view)} ${viewsNow().length}`, dotElements);
+
+  /** How far the sunrise or sunset is that is going on right now: from -1 as its glow begins, 0 at its moment, to 1 as it ends. Null when there is none, or no background. */
+  const glowing = (now: number): number | null => {
+    const at = glow === null || level === 0 ? null : (now - glow.at) / GLOW_MS;
+    return at !== null && at > -1 && at < 1 ? at : null;
   };
 
   /** The weather, as strong as the wheel has set it. A sunrise or sunset has its own sky, and only the clouds, rain and snow in front of it. */
-  const weatherElements = (page: View): Element[] => {
+  const weatherElements = (page: View, front: boolean): Element[] => {
     if (weather === null || level === 0) return [];
-    const path = sceneFile(weather, page === "sun" ? "front" : page === "time" ? "mid" : "left");
+    const path = sceneFile(weather, front ? "front" : page === "time" ? "mid" : "left");
     if (path === null) return [];
-    const front = page === "sun";
     return once("weather", `${path} ${level} ${sceneAgain}`, () => [
       {
-        id: sceneAgain ? "f_weather2" : "f_weather1", type: "animation", path, x: 0, y: 0, opacity: level,
+        id: sceneAgain ? "f_weather2" : "f_weather1", type: "animation", path, x: 0, y: 0, opacity: Math.max(1, Math.round(100 * lightOf(level))),
         z_index: front ? Z.front : Z.weather, display: "front",
       } as Element,
     ]);
   };
 
-  /** The sky of a sunrise or sunset, and the sun where it is by now. On black there is just the sun on its horizon. */
-  const sunElements = (now: number): Element[] => {
-    if (sun === null) return [];
-    const { kind, at } = sun.event;
-    const look = SUN_LOOKS[kind];
-    const { a, b, t0, t1 } = sunLeg(sun, now);
-    const along = Math.min(1, Math.max(0, (now - t0) / Math.max(1, t1 - t0)));
-    const entered = sunTimer === null ? 1 : Math.min(1, Math.max(0, (now - sunSince) / SUN_ENTER_MS));
-    const place = Math.round(look.enter + (a + (b - a) * along - look.enter) * easeOut(entered));
-    // On black it stays in sight at the edge.
-    const row = level === 0 && entered === 1 ? Math.min(16, Math.max(-2, place)) : place;
-    // The sky changes in small steps after the sun's moment.
-    const drift = now < at ? 0 : Math.round(along * 16) / 16;
-    const shine = level / 100;
-    return [
-      ...once("sky", `${kind} ${drift} ${level}`, () => {
-        const sky = (color: string, [first, second]: number[]) => color + alphaHex((first + (second - first) * drift) * shine);
-        const elements = [box("f_ground", 0, HORIZON_Y + 1, SCREEN_WIDTH, 15 - HORIZON_Y, Z.ground, ["#000000FF"])];
-        if (level > 0) {
-          elements.push(
-            box("f_sky", 0, 0, SCREEN_WIDTH, HORIZON_Y, Z.sky, [sky(look.skyTop, look.topAlpha), sky(look.skyBottom, look.bottomAlpha)]),
-            box("f_horizon", 0, HORIZON_Y, SCREEN_WIDTH, 1, Z.horizon, [look.horizon + alphaHex(255 * shine)]),
-          );
-        }
-        if (level < 100) elements.push(box("f_short_horizon", SHORT_HORIZON_X, HORIZON_Y, SHORT_HORIZON_WIDTH, 1, Z.ground, [`${look.horizon}FF`]));
-        return elements;
-      }),
-      ...once("sun", `${kind} ${row}`, () => [box("f_sun", SUN_X, row - (SUN_SIZE - 1) / 2, SUN_SIZE, SUN_SIZE, Z.sun, [`${look.sun}FF`], (SUN_SIZE + 1) / 2)]),
-    ];
+  /** The sky while the sun rises or sets, `at` from -1 to 1. It comes up out of the dark and goes back to it. */
+  const skyElements = (at: number): Element[] => {
+    if (glow === null) return [];
+    const { kind } = glow;
+    // In steps: the eye sees no smaller ones.
+    const step = Math.round(at * 20) / 20;
+    return once("sky", `${kind} ${step} ${level}`, () => {
+      const look = SUN_LOOKS[kind];
+      const light = Math.min(1, (1 - Math.abs(step)) * 2) * lightOf(level);
+      const sky = (color: string, [first, second]: number[]) => color + alphaHex((first + (second - first) * Math.max(0, step)) * light);
+      return [
+        box("f_ground", 0, HORIZON_Y + 1, SCREEN_WIDTH, 15 - HORIZON_Y, Z.ground, ["#000000FF"]),
+        box("f_sky", 0, 0, SCREEN_WIDTH, HORIZON_Y, Z.sky, [sky(look.skyTop, look.topAlpha), sky(look.skyBottom, look.bottomAlpha)]),
+        box("f_horizon", 0, HORIZON_Y, SCREEN_WIDTH, 1, Z.horizon, [look.horizon + alphaHex(255 * light)]),
+      ];
+    });
+  };
+
+  /** The sun itself, which moves along when the time does. */
+  const sunElement = (at: number, page: View): Element[] => {
+    if (glow === null) return [];
+    const { start, moment, end, sun: color } = SUN_LOOKS[glow.kind];
+    const row = Math.round(at < 0 ? moment + (start - moment) * -at : moment + (end - moment) * at);
+    return [box("f_sun", page === "time" ? SUN_X.mid : SUN_X.left, row - (SUN_SIZE - 1) / 2, SUN_SIZE, SUN_SIZE, Z.sun, [color + alphaHex((255 * level) / 100)], (SUN_SIZE + 1) / 2)];
   };
 
   /** Information over a background of this strength: with a thin dark outline, so it reads on every one of them. */
-  const overBackground = (elements: Element[], depth: number): Element[] => {
-    const alpha = Math.round(OUTLINE_ALPHA * Math.min(1, depth / FULL_INK));
-    const all = elements.map((el) => ({ ...el, z_index: Z.info }) as Element);
-    if (alpha === 0) return all;
+  const overBackground = (elements: Element[], depth: number, sky: boolean): Element[] => {
+    const alpha = Math.round((sky ? SKY_OUTLINE_ALPHA : OUTLINE_ALPHA) * Math.min(1, lightOf(100 * depth) / FULL_OUTLINE));
+    if (alpha === 0) return elements;
+    const all = [...elements];
     const dark = `#000000${alphaHex(alpha)}`;
     for (const el of elements) {
       if (el.type !== "text") continue;
-      [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(([dx, dy], i) => {
+      OUTLINE.forEach(([dx, dy], i) => {
         all.push({ ...el, id: `${el.id}_o${i}`, color: dark, x: (el.x ?? 0) + dx, y: (el.y ?? 0) + dy, z_index: Z.outline } as Element);
       });
     }
     return all;
   };
 
-  /** What stands next to the time in a view. */
-  const besideElements = (page: View, timeColor: string, alarmColor: string): Element[] => {
-    const right = SCREEN_WIDTH - 1;
+  /** What stands next to the time in a view: a small name with the value below it, in a color of its own, so the time stays the first thing one sees. */
+  const besideElements = (page: View): Element[] => {
+    const right = SCREEN_WIDTH;
+    // Above the strip there is only room for the value.
+    const named = dial === "info";
+    const y = named ? 10 : 8;
+    const name = (id: string, text: string, color: string) => (named ? [label(`f_${id}_name`, text, "tiny", color, right, 0, "top_right", "front")] : []);
     if (page === "both") {
       const minutes = minutesAt(target);
-      const alarm = timeText(minutes);
-      return [
-        label("f_beside", alarm, "extra_large", alarmColor, right + 1 - halfWidth() - timeWidth(alarm), 8, "mid_left", "front"),
-        // Only the alarm has its AM or PM here: the time now needs none, and two would not fit.
-        ...halfElements("f_beside", minutes, alarmColor, right + 2 - halfWidth()),
-      ];
+      // Only the alarm has its AM or PM here: the time now needs none.
+      const half = clock === "12" ? [label("f_alarm_half", halfOfDay(minutes), "tiny", ALARM_INK, right, y + 1, "mid_right", "front")] : [];
+      return [label("f_alarm", timeText(minutes), "condensed", ALARM_INK, right - (clock === "12" ? HALF_WIDTH : 0), y, "mid_right", "front"), ...half, ...name("alarm", "ALARM", ALARM_INK)];
     }
     if (page === "degrees" && weather !== null) {
       return [
-        label("f_beside", String(weather.degrees), "bold", timeColor, right - 11, 8, "mid_right", "front"),
+        label("f_degrees", String(weather.degrees), "condensed", WEATHER_INK, right - 10, y, "mid_right", "front"),
         // The degree sign is drawn: the fonts have none.
-        { id: "f_degree", type: "rectangle", x: right - 10, y: 4, width: 3, height: 3, fill: "none", border_width: 1, border_color: timeColor, display: "front" } as Element,
-        label("f_unit", weather.unit, "bold", timeColor, right, 8, "mid_right", "front"),
+        { id: "f_degree", type: "rectangle", x: right - 10, y: y - 4, width: 3, height: 3, fill: "none", border_width: 1, border_color: WEATHER_INK, display: "front" } as Element,
+        label("f_unit", weather.unit, "condensed", WEATHER_INK, right, y, "mid_right", "front"),
+        ...name("weather", WEATHER_WORDS[weather.kind], WEATHER_INK),
       ];
     }
     if (page === "sun" && sun !== null) {
-      return [label("f_beside", timeText(minutesAt(sun.event.at)), "condensed", `${SUN_LOOKS[sun.event.kind].ink}FF`, right, 6, "mid_right", "front")];
+      const ink = `${SUN_LOOKS[sun.event.kind].ink}FF`;
+      return [label("f_sun_time", timeText(minutesAt(sun.event.at)), "condensed", ink, right, y, "mid_right", "front"), ...name("sun", sun.event.kind.toUpperCase(), ink)];
     }
     return [];
   };
 
-  /** The information over its background. */
-  const clockElements = (now: number, bright: boolean): Element[] => {
-    const page = viewNow(view);
-    // Without weather only the sun's view has a background.
-    const depth = weather !== null || page === "sun" ? level / 100 : 0;
+  const timePart = (page: View) => (page === "time" ? "time" : "time left");
+
+  /** Everything that moves when the wheel or OK goes from one thing to the next, each in its place: the information, the sun behind it, the strip. */
+  const pieces = (now: number, bright: boolean): Element[] => {
+    const page = pageNow();
+    const at = glowing(now);
     const time = timeText(minutesAt(now));
     const lift = dial === "info" ? 0 : LIFT;
-    const key = `${page} ${time} ${target} ${offsetMs} ${depth} ${bright} ${lift} ${weather?.degrees} ${sun?.event.at}`;
-    const info = once("info", key, () => {
-      const ink = Math.min(1, depth / FULL_INK);
-      const timeColor = mix(AMBER, WAKE, ink) + alphaHex(bright ? 255 : 160);
-      const alarmColor = WAKE.slice(0, 7) + alphaHex((160 + 56 * ink) * (bright ? 1 : 0.6));
-      const timeX = page === "time" ? Math.round((SCREEN_WIDTH - timeWidth(time)) / 2) : 0;
-      const elements = [label("f_time", time, "extra_large", timeColor, timeX, 8, "mid_left", "front"), ...besideElements(page, timeColor, alarmColor)];
-      return overBackground(lift === 0 ? elements : elements.map((el) => ({ ...el, y: (el.y ?? 0) - lift }) as Element), depth);
-    });
-    return [...weatherElements(page), ...(page === "sun" ? sunElements(now) : []), ...info];
-  };
-
-  const stripValue = (): string => {
-    if (dial === "background") return level === 0 ? "Off" : `${level}%`;
-    return brightness === null ? "" : brightness === "auto" ? "Auto" : `${brightness}%`;
-  };
-
-  /** The background's or the brightness's level, small along the bottom: a cloud or a light, a bar, and the value. */
-  const stripElements = (): Element[] => {
-    const filled = dial === "background" ? level : typeof brightness === "number" ? brightness : 0;
-    const width = 38;
-    return [
-      ...once("strip", dial, () => [
-        { id: "f_strip_icon", type: "image", path: `images/icon_${dial === "background" ? "cloud" : "light"}.png`, x: 0, y: 10, z_index: Z.info, display: "front" } as Element,
-        box("f_strip_edge", 12, 12, width + 2, 4, Z.outline, [`#000000${alphaHex(OUTLINE_ALPHA)}`]),
-        box("f_strip_back", 53, 11, 19, 5, Z.outline, [`#000000${alphaHex(OUTLINE_ALPHA)}`]),
-        box("f_strip_track", 13, 13, width, 2, Z.info, ["#6B4A2AFF"]),
-      ]),
-      ...once("value", `${stripValue()} ${filled}`, () => {
-        const elements = filled > 0 ? [box("f_strip_fill", 13, 13, Math.max(1, Math.round((width * filled) / 100)), 2, Z.dots, [AMBER])] : [];
-        if (stripValue() !== "") elements.push({ ...label("f_strip_value", stripValue(), "small", WAKE, 71, 13, "mid_right", "front"), z_index: Z.info } as Element);
-        return elements;
+    const placed = (elements: Element[]) => elements.map((el) => ({ ...el, y: (el.y ?? 0) - lift, z_index: Z.info }) as Element);
+    // Apart from each other: only the time changes every minute.
+    const info = [
+      ...once(timePart(page), `${time} ${depthNow(now)} ${bright} ${lift}`, () => {
+        const color = inkNow() + alphaHex(bright ? 255 : 160);
+        return placed([label("f_time", time, "extra_large", color, page === "time" ? Math.round((SCREEN_WIDTH - timeWidth(time)) / 2) : MARGIN, 8, "mid_left", "front")]);
       }),
+      ...once(`beside ${page}`, `${target} ${offsetMs} ${lift} ${weather?.kind} ${weather?.degrees} ${sun?.event.at}`, () => placed(besideElements(page))),
     ];
+    return [...(at === null ? [] : sunElement(at, page)), ...info, ...(dial === "info" ? [] : stripElements())];
   };
 
-  /** The back display while the wheel changes one of the two. */
-  const adjustBack = (): Element[] => {
-    const background = dial === "background";
+  /** How strong the background is behind the information, from 0 to 1. */
+  const depthNow = (now: number): number => (weather !== null || glowing(now) !== null ? level / 100 : 0);
+
+  /** The information over its background. */
+  const clockElements = (now: number, bright: boolean): Element[] => {
+    const at = glowing(now);
+    const moving = screen.moving();
+    // A scene takes the bar a moment to open, so while something moves the old one stays.
+    const scene = moving === null ? weatherElements(pageNow(), at !== null) : (kept.get("weather")?.elements ?? []);
+    const sky = at === null ? [] : skyElements(at);
+    if (moving !== null) return [...scene, ...sky, ...moving];
+    const page = pageNow();
+    const still = pieces(now, bright).filter(({ z_index }) => z_index !== Z.info);
+    const outlined = [timePart(page), `beside ${page}`].flatMap((part) => {
+      const { key, elements } = kept.get(part) ?? { key: "", elements: [] };
+      return once(`outline ${part}`, `${key} ${depthNow(now)} ${at !== null}`, () => overBackground(elements, depthNow(now), at !== null));
+    });
+    return [...scene, ...sky, ...still, ...outlined];
+  };
+
+  /** How loud the alarm will be. */
+  const loudness = () => volume ?? volumeNow;
+
+  const knobValue = (): string => {
+    if (knob === "background") return level === 0 ? "OFF" : `${level}%`;
+    if (knob === "sound") return alarmSound.toUpperCase();
+    if (knob === "volume") return loudness() === null ? "" : loudness() === 0 ? "OFF" : `${loudness()}%`;
+    return brightness === null ? "" : brightness === "auto" ? "AUTO" : `${brightness}%`;
+  };
+
+  /** One of the quick settings, small along the bottom: its name and value, and while the wheel changes it a bar behind them. */
+  const stripElements = (): Element[] =>
+    once("strip", `${dial} ${knob} ${knobValue()}`, () => {
+      const middle = STRIP_Y + STRIP_HEIGHT / 2;
+      const text = (id: string, value: string, color: string, x: number, align: string) =>
+        ({ ...label(`f_${knob}_${id}`, value, "tiny", color, x, middle, align, "front"), z_index: Z.value }) as Element;
+      const elements = [box("f_strip", 0, STRIP_Y, SCREEN_WIDTH, STRIP_HEIGHT, Z.track, ["#000000C0"])];
+      if (dial === "choose") {
+        elements.push(text("name", knob.toUpperCase(), WAKE, 1, "mid_left"));
+        if (knobValue() !== "") elements.push(text("value", knobValue(), AMBER, SCREEN_WIDTH, "mid_right"));
+        return elements;
+      }
+      const auto = knob === "brightness" && brightness === "auto";
+      const room = knob === "brightness" ? SCREEN_WIDTH - AUTO_WIDTH - 1 : SCREEN_WIDTH;
+      const filled = knob === "background" ? level : knob === "volume" ? (loudness() ?? 0) : knob === "sound" ? 100 : typeof brightness === "number" ? brightness : 0;
+      elements.push(box("f_bar", 0, STRIP_Y, room, STRIP_HEIGHT, Z.track, ["#FF9A3C30"]), text("name", knob.toUpperCase(), auto ? WAKE_DIM : WAKE, 1, "mid_left"));
+      if (filled > 0) elements.push(box("f_bar_fill", 0, STRIP_Y, Math.max(1, Math.round((room * filled) / 100)), STRIP_HEIGHT, Z.fill, ["#B0601CFF"]));
+      if (knob !== "brightness") elements.push(text("value", knobValue(), WAKE, SCREEN_WIDTH, "mid_right"));
+      else elements.push(box("f_auto", SCREEN_WIDTH - AUTO_WIDTH, STRIP_Y, AUTO_WIDTH, STRIP_HEIGHT, Z.fill, [auto ? AMBER : "#FF9A3C30"]), text("auto", "AUTO", auto ? "#000000FF" : AMBER_DIM, SCREEN_WIDTH - AUTO_WIDTH + 1, "mid_left"));
+      return elements;
+    });
+
+  /** The back display while the wheel is on the quick settings. */
+  const knobBack = (): Element[] => {
+    const change = dial === "change";
+    const name = { brightness: "Brightness", volume: "Alarm volume", sound: "Alarm sound", background: "Background" }[knob];
+    const place = `${soundIndex(alarmSound) + 1}/${CUSTOM_SOUNDS.length}`;
+    const how = { brightness: brightness === "auto" ? "The bar adjusts by itself." : "After 100% comes Auto.", volume: "Turn, then listen.", sound: `${place}. Turn, then listen.`, background: "Turn to fade it in or out." };
     return [
-      label("b_a_name", background ? "BACKGROUND" : "BRIGHTNESS", "small", GRAY_DIM, 74, 10, "center", "back"),
-      label("b_a_value", stripValue(), "bold", GRAY_BRIGHT, 74, 30, "center", "back"),
-      label("b_a_what", background ? `Turn to fade the ${weather === null ? "sky" : "weather"}.` : "Turn past 100% for Auto.", "small", GRAY_BRIGHT, 74, 50, "center", "back"),
-      label("b_a_next", background ? "OK: brightness. Back: done." : "OK or Back: done.", "small", GRAY_DIM, 74, 70, "center", "back"),
+      label("b_a_name", name.toUpperCase(), "small", GRAY_DIM, 74, 10, "center", "back"),
+      label("b_a_value", knobValue() || "...", "bold", GRAY_BRIGHT, 74, 30, "center", "back"),
+      label("b_a_what", change ? how[knob] : "Turn: next setting.", "small", GRAY_BRIGHT, 74, 50, "center", "back"),
+      label("b_a_next", change ? "OK or Back: done." : "OK: change it. Back: done.", "small", GRAY_DIM, 74, 70, "center", "back"),
     ];
   };
 
-  /** There is something to put behind the information. */
-  const hasBackground = () => weather !== null || sun !== null;
+  /** The quick settings there are to turn to: a background only when something can be behind the information. */
+  const knobsNow = (): Knob[] => {
+    const knobs: Knob[] = ["brightness", "volume", "sound"];
+    if (weather !== null || place !== null) knobs.push("background");
+    return knobs;
+  };
 
   const armedElements = (): Element[] => {
     const now = Date.now();
+    const elements = clockElements(now, true);
     // The strip is where the progress line is otherwise.
-    const elements = [...clockElements(now, true), ...(dial === "info" ? once("progress", String(litDots(now)), () => progressBar(now)) : stripElements()), ...once("dots", `${dotsLight} ${viewNow(view)} ${viewsNow().length}`, dotElements)];
-    if (dial !== "info") return [...elements, ...once("back", `${dial} ${stripValue()}`, adjustBack)];
+    if (dial === "info") elements.push(...once("progress", String(litDots(now)), () => progressBar(now)));
+    elements.push(...dotsNow());
+    if (dial !== "info") return [...elements, ...once("back", `${dial} ${knob} ${knobValue()}`, knobBack)];
     const key = `${viewNow(view)} ${minutesAt(now)} ${timeLeft(target, now)} ${target} ${offsetMs} ${sun?.event.at} ${weather?.kind} ${weather?.degrees} ${level > 0} ${trouble}`;
-    return [...elements, ...once("back", key, () => armedBack(now))];
+    return [...elements, ...once(`back ${viewNow(view)}`, key, () => armedBack(now))];
   };
 
   const armedBack = (now: number): Element[] => {
@@ -856,7 +1035,7 @@ function main(): void {
     // Open-Meteo asks for its name next to its data, and the scene behind the information is that too.
     if (weather !== null && (degrees || level > 0)) elements.push(label("b_credit", "Weather: Open-Meteo.com", "small", GRAY_DIM, 74, 62, "center", "back"));
     else if (weather === null && trouble !== null) elements.push(label("b_credit", trouble, "small", GRAY_DIM, 74, 62, "center", "back"));
-    elements.push(label("b_hint", hasBackground() ? "OK: background, brightness" : "OK: brightness", "small", GRAY_DIM, 74, 74, "center", "back"));
+    elements.push(label("b_hint", "OK: settings", "small", GRAY_DIM, 74, 74, "center", "back"));
     return elements;
   };
 
@@ -866,6 +1045,7 @@ function main(): void {
       ...clockElements(now, bright),
       label("b_time", fullTimeText(minutesAt(now)), "extra_large", bright ? GRAY_BRIGHT : GRAY_DIM, 74, 34, "center", "back"),
       label("b_hint", "OK: snooze. Start: stop.", "small", GRAY_DIM, 74, 62, "center", "back"),
+      ...(weather !== null ? [label("b_credit", "Weather: Open-Meteo.com", "small", GRAY_DIM, 74, 74, "center", "back")] : []),
     ];
   };
 
@@ -897,7 +1077,21 @@ function main(): void {
     if (brightnessBefore === null) return;
     setBrightness(brightnessBefore);
     brightnessBefore = null;
-    localStorage.removeItem(BRIGHTNESS_KEY);
+    localStorage.removeItem(BRIGHTNESS_BEFORE_KEY);
+  };
+
+  /** Sets the bar to the brightness chosen for the alarm, and remembers what it was. */
+  const useBrightness = async (): Promise<void> => {
+    if (brightnessOwn === null || brightnessBefore !== null) return;
+    // While it is still being put back, the bar would answer with the old one.
+    const now = brightnessBusy && brightness !== null ? brightness : readBrightness((await get<{ value: unknown }>("display/brightness")).value);
+    if (stopped || (mode !== "armed" && mode !== "ringing") || brightnessBefore !== null) return;
+    brightness = now;
+    if (now === brightnessOwn) return;
+    brightnessBefore = now;
+    // Kept over an app that is ended before it can put it back.
+    localStorage.setItem(BRIGHTNESS_BEFORE_KEY, String(now));
+    setBrightness(brightnessOwn);
   };
 
   /** One step brighter or darker. Auto comes after the brightest, so turning it down in the dark never ends in a bright room. */
@@ -912,14 +1106,17 @@ function main(): void {
     if (brightnessBefore === null) {
       brightnessBefore = now;
       // Kept over an app that is ended before it can put it back.
-      localStorage.setItem(BRIGHTNESS_KEY, String(now));
+      localStorage.setItem(BRIGHTNESS_BEFORE_KEY, String(now));
     }
+    brightnessOwn = next;
+    brightnessSaved = false;
     setBrightness(next);
   };
 
   const enterSet = () => {
     stopTimers();
     restoreBrightness();
+    restoreVolume();
     mode = "set";
     sun = null;
     screen.show(setElements);
@@ -978,37 +1175,6 @@ function main(): void {
     screen.show(elements);
   };
 
-  /** The clock question. Coming back to it from the sound opens on the style already chosen. */
-  const enterClock = (phase: ClockPhase) => {
-    clearPhaseTimer();
-    stopPreview();
-    mode = "clock";
-    clockPhase = phase;
-    if (phase === "title") startDial(clockStyleElements);
-    else screen.show(clockStyleElements);
-  };
-
-  /** Says that there are two things to set up, before the first of them. */
-  const enterWelcome = () => {
-    mode = "welcome";
-    phaseTimer = setTimeout(() => enterClock("title"), WELCOME_MS);
-    screen.show(welcomeElements);
-  };
-
-  const afterClock = () => {
-    clearPhaseTimer();
-    if (firstRun) enterSound();
-    else enterSet();
-  };
-
-  /** Keeps the clock style on the screen and says so for a moment. */
-  const chooseClock = () => {
-    localStorage.setItem(CLOCK_KEY, clock);
-    clockPhase = "saved";
-    phaseTimer = setTimeout(afterClock, SAVED_MS);
-    screen.show(clockStyleElements);
-  };
-
   /** Shows the sound under the cursor and plays it once the wheel has come to rest. */
   const browseSound = () => {
     stopPreview();
@@ -1021,7 +1187,7 @@ function main(): void {
   const enterSound = () => {
     stopTimers();
     mode = "sound";
-    soundCursor = firstRun ? 0 : Math.max(0, soundIndex(alarmSound));
+    soundCursor = Math.max(0, soundIndex(alarmSound));
     // Silent until the wheel turns: a sound right after holding OK would come as a surprise. The first turn plays the current one.
     soundPhase = "title";
     startDial(soundElements);
@@ -1033,38 +1199,16 @@ function main(): void {
     enterSet();
   };
 
-  /** From "Saved" to the two notes on changing things later, told once after the first choice, then to the time. */
-  const afterSaved = () => {
-    clearPhaseTimer();
-    if (soundPhase === "note") {
-      soundPhase = "settings";
-      phaseTimer = setTimeout(leaveSound, NOTE_MS);
-      screen.show(soundElements);
-      return;
-    }
-    if (!noteNext) {
-      leaveSound();
-      return;
-    }
-    noteNext = false;
-    soundPhase = "note";
-    phaseTimer = setTimeout(afterSaved, NOTE_MS);
-    screen.show(soundElements);
-  };
-
   /** Keeps the sound under the cursor as the alarm and says so for a moment. */
   const chooseSound = () => {
     stopPreview();
     const id = CUSTOM_SOUNDS[soundCursor];
-    if (id !== alarmSound || firstRun) {
+    if (id !== alarmSound) {
       alarmSound = id;
       localStorage.setItem(SOUND_KEY, id);
     }
-    noteNext = firstRun;
-    firstRun = false;
-    numbered = false;
     soundPhase = "saved";
-    phaseTimer = setTimeout(afterSaved, SAVED_MS);
+    phaseTimer = setTimeout(leaveSound, SAVED_MS);
     screen.show(soundElements);
   };
 
@@ -1084,13 +1228,12 @@ function main(): void {
       return;
     }
     const now = Date.now();
-    const was = viewNow(view);
     target -= offsetMs - targetOffset;
     targetOffset = offsetMs;
     // An alarm in the hour that was skipped rings right away; one that is long past, as after a change of time zone, the next time.
     if (now - target > 2 * 60 * MINUTE_MS) target = nextOccurrence(minutesAt(target), now);
     sun = sunPath(sun === null || now >= sun.gone ? now : sun.from);
-    settleView(was);
+    showArmed();
     if (timer !== null) clearTimeout(timer);
     scheduleCheck();
   };
@@ -1115,7 +1258,7 @@ function main(): void {
     const event = findSun(from);
     if (event === null) return null;
     const next = findSun(event.at);
-    const gone = Math.min(event.at + SUN_DRIFT_MS, target, next === null ? target : (event.at + next.at) / 2);
+    const gone = Math.min(event.at + GLOW_MS, target, next === null ? target : (event.at + next.at) / 2);
     return { event, from, gone, last: next === null };
   };
 
@@ -1126,57 +1269,168 @@ function main(): void {
     sceneAgain = !sceneAgain;
   };
 
-  /** Gives the wheel something else to do, or back to the information. */
-  const setDial = (next: Dial) => {
+  /**
+   * Goes from one thing on the armed screen to the next: what is on both moves to its new place, what is new comes in from `enter`
+   * away, and what is gone leaves by `leave`. Turned again halfway, it goes on from where things are.
+   */
+  const glideTo = (change: () => void, enter: [number, number], leave: [number, number]) => {
+    const now = Date.now();
+    const was = dial;
+    const before = new Map((screen.moving() ?? pieces(now, true)).map((el) => [el.id, el] as [string, Element]));
+    change();
+    // When the quick settings come up from below, the small names above the values make room upwards.
+    const opposite = ({ z_index }: Element) => z_index === Z.info && was !== dial;
+    const things: Array<{ element: Element; x: number; y: number; dx: number; dy: number; out: boolean; text: [string, string] }> = [];
+    const add = (element: Element, dx: number, dy: number, out: boolean) => {
+      // What stays where it is needs no steps.
+      if (dx === 0 && dy === 0) return;
+      things.push({ element, x: element.x ?? 0, y: element.y ?? 0, dx, dy, out, text: halvesOf(element) });
+    };
+    pieces(now, true).forEach((element) => {
+      const old = before.get(element.id);
+      before.delete(element.id);
+      if (old) add(element, (old.x ?? 0) - (element.x ?? 0), (old.y ?? 0) - (element.y ?? 0), false);
+      else add(element, enter[0], opposite(element) ? -enter[1] : enter[1], false);
+    });
+    before.forEach((element) => add(element, leave[0], opposite(element) ? -leave[1] : leave[1], true));
+    // The bar moves them one by one, so what is in front goes first and nothing runs over it.
+    things.sort((a, b) => Number(b.out) - Number(a.out) || (enter[1] < 0 ? b.y - a.y : a.y - b.y));
+    const places = (p: number) => {
+      const done = easeOut(p);
+      return things.map(({ x, y, dx, dy, out }) => [x + Math.round(dx * (out ? done : 1 - done)), y + Math.round(dy * (out ? done : 1 - done))]);
+    };
+    const ids = things.map(({ element }) => element.id);
+    if (ids.length === 0) {
+      screen.show(armedElements);
+      return;
+    }
+    screen.move({
+      ms: GLIDE_MS,
+      since: null,
+      make: armedElements,
+      step: (p) => places(p).map(([x, y], i) => `${things[i].text[0]}"x":${x},"y":${y}${things[i].text[1]}`).join(),
+      ids,
+      at: (p) => {
+        const now = places(p);
+        return [...pieces(Date.now(), true).filter(({ id }) => !ids.includes(id)), ...things.map(({ element }, i) => moved(element, now[i][0], now[i][1]))];
+      },
+      // Things on the move go without their outline: the fewer there are, the smoother it is.
+      gone: ids.flatMap((id) => OUTLINE.map((_, i) => `${id}_o${i}`)),
+      added: dotsNow,
+      arrived: things.filter(({ out }) => !out).map(({ element }) => element),
+    });
+  };
+
+  /** Back to the information once the wheel has rested on the quick settings for a while. */
+  const waitForTurn = () => {
     if (adjustTimer !== null) clearTimeout(adjustTimer);
+    adjustTimer = dial === "info" ? null : setTimeout(() => setDial("info"), dial === "change" && (knob === "volume" || knob === "sound") ? LISTEN_MS : ADJUST_MS);
+  };
+
+  /** Gives the wheel something else to do: the information, the choice of what to set, or the setting itself. */
+  const setDial = (next: Dial) => {
     if (dotsTimer !== null) clearTimeout(dotsTimer);
-    adjustTimer = null;
     dotsTimer = null;
     dotsLight = 0;
-    if (dial === "background") saveChoices();
-    dial = next;
-    if (next !== "info") adjustTimer = setTimeout(() => setDial("info"), ADJUST_MS);
-    if (next === "background") playScene();
-    if (next === "brightness" && brightnessBefore === null) {
+    saveChoices();
+    stopPreview();
+    restoreVolume();
+    const was = dial;
+    if (was !== next && (was === "info" || next === "info")) {
+      // The strip comes up from below, and goes back there.
+      glideTo(() => {
+        dial = next;
+        if (was === "info") knob = "brightness";
+      }, [0, STRIP_HEIGHT], [0, STRIP_HEIGHT]);
+    } else {
+      dial = next;
+      screen.move(null);
+      screen.show(armedElements);
+    }
+    waitForTurn();
+    if (next === "change" && knob === "background") playScene();
+    if (was === "info" && volume === null) {
+      void get<{ volume: number }>("audio/volume")
+        .then((answer) => {
+          volumeNow = answer.volume;
+          if (mode === "armed" && dial !== "info") screen.show(armedElements);
+        })
+        .catch(report);
+    }
+    if (was === "info" && brightnessBefore === null) {
       brightness = null;
       void get<{ value: unknown }>("display/brightness")
         .then(({ value }) => {
           brightness ??= readBrightness(value);
-          if (mode === "armed" && dial === "brightness") screen.show(armedElements);
+          if (mode === "armed" && dial !== "info") screen.show(armedElements);
         })
         .catch(report);
     }
-    screen.show(armedElements);
   };
 
-  /** A turn of the wheel while it changes the background or the brightness. */
-  const turnDial = (delta: number) => {
-    if (dial === "background") {
+  /** Plays the alarm once the wheel has come to rest, as loud as it will be. */
+  const hearAlarm = () => {
+    stopPreview();
+    autoplayTimer = setTimeout(() => {
+      autoplayTimer = null;
+      previewing = true;
+      playSound();
+      previewEnd = setTimeout(() => {
+        previewEnd = null;
+        previewing = false;
+      }, (SOUND_SECONDS[alarmSound] ?? 5) * 1000 + 200);
+    }, AUTOPLAY_MS);
+  };
+
+  /** A turn of the wheel on the quick settings: to the next or the one before, or up and down in the one it changes. */
+  const turnDial = (delta: number, spin: boolean) => {
+    waitForTurn();
+    if (dial === "choose") {
+      const knobs = knobsNow();
+      const side = delta > 0 ? SCREEN_WIDTH : -SCREEN_WIDTH;
+      if (!spin && knobs.length > 1) glideTo(() => void (knob = knobs[(knobs.indexOf(knob) + (delta > 0 ? 1 : -1) + knobs.length) % knobs.length]), [side, 0], [-side, 0]);
+      return;
+    }
+    if (knob === "background") {
       const next = Math.min(100, Math.max(0, level + (delta > 0 ? LEVEL_STEP : -LEVEL_STEP)));
       if (next !== level) levelSaved = false;
       level = next;
+    } else if (knob === "volume") {
+      const now = loudness();
+      if (now === null) return;
+      volume = delta > 0 ? Math.min(100, (Math.floor(now / VOLUME_STEP) + 1) * VOLUME_STEP) : Math.max(VOLUME_STEP, (Math.ceil(now / VOLUME_STEP) - 1) * VOLUME_STEP);
+      volumeSaved = false;
+      hearAlarm();
+    } else if (knob === "sound") {
+      alarmSound = CUSTOM_SOUNDS[(soundIndex(alarmSound) + (delta > 0 ? 1 : -1) + CUSTOM_SOUNDS.length) % CUSTOM_SOUNDS.length];
+      soundSaved = false;
+      hearAlarm();
     } else {
       turnBrightness(delta);
     }
-    if (adjustTimer !== null) clearTimeout(adjustTimer);
-    adjustTimer = setTimeout(() => setDial("info"), ADJUST_MS);
     screen.show(armedElements);
   };
 
-  /** Draws the armed screen after something about its views has changed. `was` is the one that showed before. */
-  const settleView = (was: View) => {
-    if (mode !== "armed" || arming) return;
-    if (viewNow(view) === "sun" && was !== "sun") enterSun();
-    else screen.show(armedElements);
+  /** Draws the armed screen after something it shows has changed. */
+  const showArmed = () => {
+    if (mode === "armed") screen.show(armedElements);
+  };
+
+  /** Looks for a sunrise or sunset that is going on right now, whatever the alarm: once a minute, since it takes the bar a moment. */
+  const findGlow = () => {
+    const now = Date.now();
+    const minute = Math.floor(now / MINUTE_MS);
+    if (place === null || minute === glowMinute) return;
+    glowMinute = minute;
+    glow = sunEventBetween(now - GLOW_MS, now + GLOW_MS, place.lat, place.lon);
   };
 
   /** Finds out where the bar is and what the weather is there, when either is missing or getting old. */
   const refreshWeather = () => {
     const now = Date.now();
-    const was = viewNow(view);
     if (weather !== null && Math.abs(now - weatherAt) > WEATHER_STALE_MS) {
       weather = null;
-      settleView(was);
+      showArmed();
     }
     const wanted = place === null || (settings.weather !== null && (weather === null || Math.abs(now - weatherAt) > WEATHER_REFRESH_MS));
     if (!wanted || weatherBusy || Math.abs(now - weatherTriedAt) < (offline ? OFFLINE_RETRY_MS : WEATHER_RETRY_MS)) return;
@@ -1186,34 +1440,31 @@ function main(): void {
       try {
         if (place === null) {
           place = settings.place ?? (await zonePlace());
-          const before = viewNow(view);
           if (stopped) return;
           if (place === null) {
             trouble = settings.weather === null ? null : "No weather: no location set";
             return;
           }
-          if (mode === "armed" && sun === null) {
-            sun = sunPath(armedAt);
-            settleView(before);
-          }
+          findGlow();
+          if (mode === "armed" && sun === null) sun = sunPath(armedAt);
+          showArmed();
         }
         if (settings.weather === null) return;
         const next = await loadWeather(place, settings.weather);
         if (stopped) return;
-        const before = viewNow(view);
         const changed = weather === null || weather.kind !== next.kind || weather.night !== next.night;
         weather = next;
         weatherAt = Date.now();
         trouble = null;
         offline = false;
         if (changed) playScene();
-        settleView(before);
+        showArmed();
       } catch (err) {
         offline = await wifiOff();
         trouble = offline ? "No weather: Wi-Fi is off" : "No weather right now";
         // Without Wi-Fi it fails every minute, and that is no surprise.
         if (!offline) report(err);
-        if (!stopped && mode === "armed" && !arming && weather === null) screen.show(armedElements);
+        if (!stopped && weather === null) showArmed();
       } finally {
         weatherBusy = false;
       }
@@ -1223,7 +1474,7 @@ function main(): void {
   const scheduleCheck = () => {
     const now = Date.now();
     const toMinute = MINUTE_MS - (now % MINUTE_MS) + 20;
-    timer = setTimeout(check, Math.min(toMinute, MAX_WAIT_MS, untilNextDot(now), untilSunMoves(now), Math.max(target - now, 20)));
+    timer = setTimeout(check, Math.min(toMinute, MAX_WAIT_MS, untilNextDot(now), Math.max(target - now, 20)));
   };
 
   const check = () => {
@@ -1236,11 +1487,11 @@ function main(): void {
     const now = Date.now();
     refreshOffset();
     refreshWeather();
+    findGlow();
     // Once the sun has drifted out of sight, the next sunrise or sunset takes its place, if one comes before the alarm.
     if (sun !== null && !sun.last && now >= sun.gone) {
       const next = sunPath(now);
       sun = next ?? { ...sun, last: true };
-      if (next !== null && view === "sun") enterSun();
     }
     screen.show(armedElements);
     scheduleCheck();
@@ -1248,28 +1499,28 @@ function main(): void {
 
   /** A band opens from the middle of the front display, then fades away over the armed screen. */
   const playArmEffect = () => {
-    const since = Date.now();
-    sceneAt = since;
-    const withBand = (): Element[] => {
-      const p = Math.min(1, Math.max(0, (Date.now() - since) / FX_MS));
-      const half = Math.max(1, Math.round((SCREEN_WIDTH / 2) * Math.min(1, p * 2)));
-      return [...armedElements(), box("f_fx", SCREEN_WIDTH / 2 - half, 0, 2 * half, 16, Z.effect, [`#FF9A3C${alphaHex(140 * Math.min(1, (1 - p) * 2))}`])];
-    };
-    const step = () => {
+    sceneAt = Date.now();
+    screen.move({
+      ms: FX_MS,
+      since: null,
+      make: armedElements,
+      step: (p) => {
+        const half = Math.max(1, Math.round((SCREEN_WIDTH / 2) * Math.min(1, p * 2)));
+        return JSON.stringify(box("f_fx", SCREEN_WIDTH / 2 - half, 0, 2 * half, SCREEN_HEIGHT, Z.effect, [`#FF9A3C${alphaHex(140 * Math.min(1, (1 - p) * 2))}`]));
+      },
+      ids: ["f_fx"],
+      at: null,
+      gone: [],
+      added: null,
+      arrived: null,
+    });
+    timer = setTimeout(() => {
       timer = null;
-      if (mode !== "armed") return;
-      // A clock that stepped back would otherwise hold it.
-      if (Math.abs(Date.now() - since) < FX_MS) {
-        screen.show(withBand);
-        timer = setTimeout(step, FRAME_MS);
-      } else {
-        arming = false;
-        if (viewNow(view) === "sun") enterSun();
-        else screen.show(armedElements);
-        scheduleCheck();
-      }
-    };
-    step();
+      arming = false;
+      showArmed();
+      scheduleCheck();
+      void useBrightness().catch(report);
+    }, FX_MS);
   };
 
   /** Lights the dots, and lets them fade once the wheel has rested for a while. */
@@ -1285,46 +1536,36 @@ function main(): void {
     dotsTimer = setTimeout(fade, DOTS_MS);
   };
 
-  /** Lets the sun rise or set into its view. */
-  const enterSun = () => {
-    if (sunTimer !== null) clearTimeout(sunTimer);
-    sunSince = Date.now();
-    const step = () => {
-      const passed = Date.now() - sunSince;
-      // A clock that stepped back would otherwise hold the sun.
-      sunTimer = passed >= 0 && passed < SUN_ENTER_MS && viewNow(view) === "sun" ? setTimeout(step, FRAME_MS) : null;
-      screen.show(armedElements);
-    };
-    step();
-  };
-
   /** Moves to the next view, or back to the one before: the time alone, with the alarm time, with the temperature, with the sunrise or sunset if there is one. */
   const switchView = (delta: number) => {
     const views = viewsNow();
-    view = views[(views.indexOf(viewNow(view)) + (delta > 0 ? 1 : -1) + views.length) % views.length];
+    const from = viewNow(view);
+    const to = views[(views.indexOf(from) + (delta > 0 ? 1 : -1) + views.length) % views.length];
+    // Sideways when the time moves between the middle and the left, otherwise the one rolls away and the next comes after it.
+    const sideways = from === "time" || to === "time";
+    const down = delta > 0 ? SCREEN_HEIGHT : -SCREEN_HEIGHT;
+    glideTo(() => void (view = to), sideways ? [BESIDE_WIDTH, 0] : [0, down], sideways ? [BESIDE_WIDTH, 0] : [0, -down]);
     viewSaved = false;
     playScene();
-    if (view === "sun") enterSun();
-    else screen.show(armedElements);
-    // The sun moves on its own time while it is in view.
-    if (timer !== null) clearTimeout(timer);
-    scheduleCheck();
   };
 
   /** Turns the alarm on for the time of day at `at`, or, as a snooze, for that moment whatever the clock does. */
   const arm = (from: number, at: number, snooze: boolean) => {
     stopTimers();
+    restoreVolume();
     mode = "armed";
     arming = !snooze;
     armedAt = from;
     target = at;
     targetOffset = snooze ? null : offsetMs;
     refreshWeather();
+    findGlow();
     // A snooze keeps the sun that has already risen or set, so its view stays.
     sun = sunPath(from) ?? (snooze ? sun : null);
     if (!snooze) {
       playArmEffect();
     } else {
+      playScene();
       screen.show(armedElements);
       scheduleCheck();
     }
@@ -1335,6 +1576,7 @@ function main(): void {
     mode = "ringing";
     const startedAt = Date.now();
     let seconds = 0;
+    playScene();
     screen.show(() => ringingElements(true));
     playSound();
     ringTimer = setInterval(() => {
@@ -1352,18 +1594,8 @@ function main(): void {
   /* ---------- input ---------- */
 
   const onTurn = (delta: number) => {
-    if (mode === "clock") {
-      if (clockPhase === "saved") return;
-      stopPreview();
-      // The first turn shows the first style, every other one switches between the two.
-      if (clockPhase === "browse") clock = clock === "24" ? "12" : "24";
-      clockPhase = "browse";
-      screen.show(clockStyleElements);
-      return;
-    }
     if (mode === "sound") {
-      // The notes stay for their time, or until a button is pressed: a wheel still turning would skip them unread.
-      if (soundPhase !== "title" && soundPhase !== "browse") return;
+      if (soundPhase === "saved") return;
       if (soundPhase === "browse") soundCursor = (soundCursor + (delta > 0 ? 1 : -1) + CUSTOM_SOUNDS.length) % CUSTOM_SOUNDS.length;
       browseSound();
       return;
@@ -1374,7 +1606,7 @@ function main(): void {
     if (mode === "armed") {
       if (arming) return;
       if (dial !== "info") {
-        turnDial(delta);
+        turnDial(delta, gap >= 0 && gap <= TURN_GAP_MS);
         return;
       }
       showDots();
@@ -1407,40 +1639,22 @@ function main(): void {
       return;
     }
     if (event.action === "long" && event.key === "ok" && mode === "set") {
-      // With a sound fixed in the settings there is nothing to choose here.
-      if (settings.sound === null) enterSound();
+      enterSound();
       return;
     }
     if (event.action !== "short") return;
-    if (event.key === "back") screen.resend();
+    if (event.key === "back" && backClears) screen.resend();
 
-    if (mode === "welcome") {
-      if (event.key === "back") quit();
-      else enterClock("title");
-    } else if (mode === "clock") {
+    if (mode === "sound") {
+      // OK and Start do the same here: listen, choose, then move on.
       if (event.key === "back") {
-        quit();
-      } else if (clockPhase === "title") {
-        stopPreview();
-        clockPhase = "browse";
-        screen.show(clockStyleElements);
-      } else if (clockPhase === "browse") {
-        chooseClock();
-      } else {
-        afterClock();
-      }
-    } else if (mode === "sound") {
-      // OK and Start do the same here: listen, choose, then move on. Without a sound chosen yet, Back returns to the clock question or leaves the app.
-      if (event.key === "back") {
-        if (!firstRun) leaveSound();
-        else if (numbered) enterClock("browse");
-        else quit();
+        leaveSound();
       } else if (soundPhase === "title") {
         startPreview();
       } else if (soundPhase === "browse") {
         chooseSound();
       } else {
-        afterSaved();
+        leaveSound();
       }
     } else if (mode === "set") {
       if (event.key === "back" && alarmMinutes !== currentMinutes()) {
@@ -1466,9 +1680,9 @@ function main(): void {
       if (arming) {
         if (event.key === "back") enterSet();
       } else if (event.key === "ok") {
-        setDial(dial === "info" ? (hasBackground() ? "background" : "brightness") : dial === "background" ? "brightness" : "info");
+        setDial(dial === "choose" ? "change" : "choose");
       } else if (event.key === "back") {
-        // Out of the background or the brightness first; only from the information does Back turn the alarm off.
+        // Out of the quick settings first; only from the information does Back turn the alarm off.
         if (dial === "info") enterSet();
         else setDial("info");
       }
@@ -1493,28 +1707,36 @@ function main(): void {
     .then(() => {
       if (stopped) return;
       alarmMinutes = loadStoredAlarm();
-      const style = settings.clock ?? loadStoredClock();
-      clock = style ?? "24";
-      const chosen = settings.sound ?? loadStoredSound();
-      firstRun = chosen === null;
-      numbered = style === null && firstRun;
-      alarmSound = chosen ?? DEFAULT_SOUND;
+      clock = settings.clock;
+      alarmSound = loadStoredSound() ?? DEFAULT_SOUND;
+      volume = loadStoredVolume();
       const storedView = localStorage.getItem(VIEW_KEY);
       view = storedView === "both" || storedView === "degrees" || storedView === "sun" ? storedView : "time";
       level = loadStoredLevel();
+      const storedBrightness = localStorage.getItem(BRIGHTNESS_KEY);
+      brightnessOwn = storedBrightness === null ? null : readBrightness(storedBrightness);
       place = settings.place;
       refreshWeather();
       // Left over from an app that was ended with an alarm on.
-      const before = localStorage.getItem(BRIGHTNESS_KEY);
+      const before = localStorage.getItem(BRIGHTNESS_BEFORE_KEY);
       if (before !== null) {
         brightnessBefore = readBrightness(before);
         restoreBrightness();
       }
+      const volumeWas = localStorage.getItem(VOLUME_BEFORE_KEY);
+      if (volumeWas !== null) {
+        volumeBefore = Number(volumeWas);
+        restoreVolume();
+      }
       ready = true;
-      if (numbered) enterWelcome();
-      else if (style === null) enterClock("title");
-      else if (firstRun) enterSound();
-      else enterSet();
+      enterSet();
+      // Only then, so the app opens as quickly as it can.
+      void get<{ api_semver: string }>("version")
+        .then(({ api_semver }) => {
+          const [major, minor] = api_semver.split(".").map(Number);
+          backClears = major < 27 || (major === 27 && minor < 15);
+        })
+        .catch(report);
     });
 }
 

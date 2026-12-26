@@ -5,13 +5,8 @@
     "clock": {
       "type": "enum",
       "label": "Clock style",
-      "description": "Pick one here to change the one you first chose.",
-      "default": "app",
+      "default": "24",
       "options": [
-        {
-          "value": "app",
-          "label": "Chosen at first start"
-        },
         {
           "value": "24",
           "label": "24-hour"
@@ -63,90 +58,6 @@
       "label": "Progress line",
       "description": "A thin line along the bottom that fills as the alarm gets closer.",
       "default": true
-    },
-    "sound": {
-      "type": "enum",
-      "label": "Alarm sound",
-      "description": "Hear them in the app first: hold OK. Pick one here to always use it.",
-      "default": "app",
-      "options": [
-        {
-          "value": "app",
-          "label": "Choose in the app"
-        },
-        {
-          "value": "Argon",
-          "label": "Argon"
-        },
-        {
-          "value": "Awaken",
-          "label": "Awaken"
-        },
-        {
-          "value": "Bounce",
-          "label": "Bounce"
-        },
-        {
-          "value": "Carbon",
-          "label": "Carbon"
-        },
-        {
-          "value": "Drip",
-          "label": "Drip"
-        },
-        {
-          "value": "Gallop",
-          "label": "Gallop"
-        },
-        {
-          "value": "Helium",
-          "label": "Helium"
-        },
-        {
-          "value": "Krypton",
-          "label": "Krypton"
-        },
-        {
-          "value": "Neon",
-          "label": "Neon"
-        },
-        {
-          "value": "Nudge",
-          "label": "Nudge"
-        },
-        {
-          "value": "Orbit",
-          "label": "Orbit"
-        },
-        {
-          "value": "Osmium",
-          "label": "Osmium"
-        },
-        {
-          "value": "Oxygen",
-          "label": "Oxygen"
-        },
-        {
-          "value": "Platinum",
-          "label": "Platinum"
-        },
-        {
-          "value": "Rise",
-          "label": "Rise"
-        },
-        {
-          "value": "Sway",
-          "label": "Sway"
-        },
-        {
-          "value": "Timer",
-          "label": "Timer"
-        },
-        {
-          "value": "Wag",
-          "label": "Wag"
-        }
-      ]
     }
   }
 }
