@@ -91,8 +91,6 @@ npm run app:run
 
 For a bar on Wi-Fi, add `-- --addr <host>` to the last two. The app needs firmware 1.3.1 or later.
 
-Pushing a git tag that matches the `version` in `src/appmeta/manifest.json` builds the app and attaches it to a GitHub release.
-
 ## License
 
 The app is under the [MIT License](LICENSE). The alarm sounds are not: they come from the Android Open Source Project, under the [Apache License 2.0](sounds/LICENSE), as [sounds/README.md](sounds/README.md) says. The weather data is by [Open-Meteo](https://open-meteo.com), under CC BY 4.0, and free for apps without ads or subscriptions.
