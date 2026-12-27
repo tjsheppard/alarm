@@ -9,6 +9,9 @@ A calm bedside alarm clock for the [BUSY Bar](https://busy.app): the time in war
 - 13 animated weather scenes that move for a few seconds and then stand still, so nothing moves beside someone asleep.
 - The next sunrise or sunset before the alarm. While the sun really rises or sets, it does so behind the clock too.
 - The brightness, the alarm's volume and sound, and the strength of the background, set from the wheel while the alarm is on.
+- A wake-up light: the light around Start grows over the 10 minutes before the alarm, and flashes while it rings. It can also stay on, strobe or stay dark, and the growing can be turned off.
+- A night light: Start turns the light on and off. It goes out by itself after 10 minutes.
+- After the alarm, the time over the full weather for the rest of the day.
 - 24-hour or AM/PM, Celsius or Fahrenheit.
 
 ![Six of the views: sunrise, a clear night, sunset, snow, a thunderstorm and the plain clock](docs/views.png)
@@ -19,17 +22,22 @@ A calm bedside alarm clock for the [BUSY Bar](https://busy.app): the time in war
 | --- | --- | --- | --- | --- |
 | Setting the time | Changes the alarm time | Turns the alarm on. Held: choose a sound | Turns the alarm on | Goes back to the current time, then quits |
 | Choosing a sound | Next or previous sound, played once the wheel rests | Chooses it | Chooses it | Leaves without a change |
-| Alarm on | Next view: the time alone, with the alarm, the temperature, or the sunrise or sunset | Opens the quick settings | | Turns the alarm off |
-| Quick settings | Brightness, volume, sound or background | Changes the one in view | | Back to the views; so do 5 seconds without a turn |
-| Changing one of them | Changes it. After 100%, the brightness has Auto. The volume and the sound are played once the wheel rests | Back to the quick settings | | Back to the views; so do 5 seconds without a turn, or 8 for the volume and the sound |
+| Alarm on | Next view: the time alone, with the alarm, the temperature, or the sunrise or sunset | Opens the quick settings | Turns the light on or off | Turns the alarm off |
+| Quick settings | Brightness, volume, sound or background | Changes the one in view | The light, as above | Back to the views; so do 5 seconds without a turn |
+| Changing one of them | Changes it. After 100%, the brightness has Auto. The volume and the sound are played once the wheel rests | Back to the quick settings | The light, as above | Back to the views; so do 5 seconds without a turn, or 8 for the volume and the sound |
 | Ringing | | Snoozes | Stops the alarm | Stops the alarm |
+| After the alarm | | Light off; once it is off, back to setting the time | The same as OK | Back to setting the time |
 
-The app starts with a 24-hour clock and the sound Awaken. AM/PM is in the app's settings, called Setup in the BUSY Bar's menu, with the location, the weather, the snooze length and the progress line. What you want to see or hear while you change it is in the quick settings, and the app remembers it.
+The app starts with a 24-hour clock and the sound Awaken. AM/PM is in the app's settings, called Setup in the BUSY Bar's menu, with the location, the weather, the snooze length, the wake-up light, what the light does when the alarm rings, and the progress line. What you want to see or hear while you change it is in the quick settings, and the app remembers it.
 
 ## Good to know
 
 - The alarm only rings while the app is running. The BUSY Bar does not start apps by itself, so after a restart or a power cut the app has to be opened and the alarm turned on again.
-- It plays at the volume the bar is set to until you give it its own in the quick settings, from 10% up. It stops by itself after 10 minutes.
+- It plays at the volume the bar is set to until you give it its own in the quick settings, from 10% up. It stops by itself after 10 minutes, and the light goes out with it.
+- The light grows for 10 minutes before the alarm, or for the whole wait when that is shorter, a snooze too. Start puts it out until the alarm rings; while it is still faint, Start first turns it all the way on. Once the alarm is stopped it stays on for 10 minutes, the last of them fading. It has its own brightness, whatever the bar's is.
+- In Setup, **Wake-up light** turns the growing on or off, and **Alarm light** says what the light does while the alarm rings: Flash (once a second), Strobe (short flashes, about 2 a second), On or Off. With Off, it does not grow before the alarm or stay on after it either; Start still turns it on and off.
+- Strobe is no faster because more than 3 flashes a second can cause seizures. Anyone sensitive to flashing light should choose On or Off.
+- Turned on with Start, the light goes out by itself after 10 minutes, fading over the last 30 seconds.
 - While it rings it shows the weather, if it knows it. A snooze goes back to the view you had.
 - It keeps to the time of day when the clocks change overnight. A snooze keeps its length.
 - The weather needs the bar to be on Wi-Fi; a phone connected over Bluetooth is not enough. Without it the back display says so, and the alarm, the sunrise and the sunset work as always.
@@ -60,6 +68,7 @@ A few things that are not obvious from the code:
 
 - **Two layers.** The front display is a background (black, the weather, or the sun's sky from 30 minutes before a sunrise or sunset until 30 minutes after it) with information over it. The wheel sets how strong the background is, and the information turns from amber to cream with a dark outline so that it always reads.
 - **Brightness.** It belongs to the whole bar. The one chosen in the app is set each time an alarm is turned on, and the bar's own is put back when the alarm is off, or at the app's next start if it was closed before it could.
+- **Light.** An app can only have the light blink three times, half a second on and half a second off, by sending a color along with something to draw. Each request starts that over, so asked again every 250 ms it stays on, and with darker colors it fades. The bar puts it out by itself if the app ends. A request that comes more than half a second after the last shows as a short flicker. Flash is those three blinks, asked for again every 3 seconds.
 - **Volume.** It belongs to the whole bar too. The alarm's own is set just before a sound plays and put back when it stops, or at the app's next start. If it cannot be set, the alarm rings anyway.
 - **Settings.** An app can read its settings but not write them, and the bar's settings screen cannot play a sound. So the settings have only what is chosen once, and the app keeps the brightness, the volume, the sound and the background itself. Nothing is in both, so neither overrides the other.
 - **Weather.** Open-Meteo has no codes for haze and wind, so they are worked out from the visibility and the gusts. After 2 hours without an answer the weather goes until there is a new one.

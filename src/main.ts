@@ -41,7 +41,8 @@ const HALF_WIDTH = 11;
 const GRAY_BRIGHT = "#FFFFFFFF";
 const GRAY_DIM = "#FFFFFF90";
 
-type Mode = "sound" | "set" | "armed" | "ringing";
+/** "day" is what follows a stopped alarm: the time over the full weather, until the next alarm is to be set. */
+type Mode = "sound" | "set" | "armed" | "ringing" | "day";
 /** Times as 19:30 or as 7:30 PM. */
 type Clock = "24" | "12";
 /** The information on the armed screen: the time alone, with the alarm time, the temperature, or the next sunrise or sunset. The background is chosen apart from it. */
@@ -50,6 +51,8 @@ type View = "time" | "both" | "degrees" | "sun";
 type Dial = "info" | "choose" | "change";
 /** The quick settings, in the order of their dots. */
 type Knob = "brightness" | "volume" | "sound" | "background";
+/** What the light does while the alarm rings. With "off", it does not grow before or glow after it either. */
+type AlarmLight = "off" | "on" | "flash" | "strobe";
 /** The bar's own brightness, in percent or left to its light sensor. */
 type Brightness = number | "auto";
 /** The sunrise or sunset the information names, looked for from `from` on. At `gone` the next one takes its place, unless it is the last. */
@@ -65,6 +68,9 @@ type Settings = {
   snoozeMinutes: number;
   clock: Clock;
   progressBar: boolean;
+  /** Whether the light grows before the alarm. */
+  wakeLight: boolean;
+  alarmLight: AlarmLight;
 };
 
 /** Sounds packaged in src/sounds (raw 44.1 kHz mono PCM as .snd). */
@@ -82,6 +88,8 @@ const SAVED_MS = 1200;
 const DIAL_STEP_MS = 110;
 const DIAL_STEPS = 12;
 const DIAL_MAX_STEPS = 540;
+// Where the words next to the dial of the start screen begin.
+const SET_WORDS_X = 37;
 const SCREEN_WIDTH = 72;
 // What is at the left or right edge stays this far away from it. On the right, the fonts leave as much by themselves.
 const MARGIN = 1;
@@ -141,6 +149,32 @@ const SUN_LOOKS = {
   sunrise: { skyTop: "#FF5F8A", skyBottom: "#FFA83A", topAlpha: [72, 150], bottomAlpha: [176, 176], sun: "#FFF0A0", ink: "#FFE070", horizon: "#FFD070", start: 19, moment: 11, end: -6 },
   sunset: { skyTop: "#5A32C8", skyBottom: "#FF3A1C", topAlpha: [128, 80], bottomAlpha: [160, 56], sun: "#FF8A2A", ink: "#FF7A4A", horizon: "#FF5A30", start: -6, moment: 11, end: 19 },
 };
+/**
+ * The light around Start. An app can only have it blink three times, half a second on and half a second off, but each request starts
+ * that over: asked again before the half second is up, it stays on. If the app ends meanwhile, the bar puts it out by itself.
+ */
+const LIGHT_HOLD_MS = 250;
+const LIGHT_FADE_STEP_MS = 100;
+const LIGHT_QUICK_STEP_MS = 50;
+// The most it changes with one request, so it comes on and goes out quickly but never at once.
+const LIGHT_STEP = 0.15;
+// The bar refuses it while something more important is on the screen.
+const LIGHT_RETRY_MS = 5000;
+// Turned on with Start, it goes out by itself after this long; the fade at the end is part of that.
+const NIGHT_LIGHT_MS = 10 * MINUTE_MS;
+const NIGHT_FADE_MS = 30000;
+// The bar's three blinks take this long: asked again right after them, it flashes once a second.
+const FLASH_MS = 3000;
+// Short flashes, about 2 a second. Never more than 3, also when a request is late: faster ones can cause seizures.
+const STROBE_ON_MS = 100;
+const STROBE_OFF_MS = 350;
+// It grows for this long before the alarm, or for the whole wait when that is shorter.
+const DAWN_MS = 10 * MINUTE_MS;
+// It stays on for this long after the alarm was stopped, and fades over the last of it.
+const MORNING_LIGHT_MS = 10 * MINUTE_MS;
+const MORNING_FADE_MS = MINUTE_MS;
+// Fainter than this, the three colors of the light can no longer be mixed: it is off.
+const LIGHT_FAINTEST = 0.012;
 const DEFAULT_SOUND = "Awaken";
 const soundIndex = (id: string) => CUSTOM_SOUNDS.indexOf(id);
 const isKnownSound = (id: string) => soundIndex(id) >= 0;
@@ -210,6 +244,8 @@ function readSettings(values: Record<string, unknown> | null): Settings {
     snoozeMinutes: snooze >= 1 && snooze <= 30 ? Math.round(snooze) : 9,
     clock: values?.clock === "12" ? "12" : "24",
     progressBar: values?.progress_bar !== false,
+    wakeLight: values?.wake_light !== false,
+    alarmLight: values?.alarm_light === "off" || values?.alarm_light === "on" || values?.alarm_light === "strobe" ? values.alarm_light : "flash",
   };
 }
 
@@ -516,7 +552,7 @@ function box(id: string, x: number, y: number, width: number, height: number, z:
 
 function main(): void {
   const screen = new Screen();
-  let settings: Settings = { place: null, weather: null, snoozeMinutes: 9, clock: "24", progressBar: true };
+  let settings: Settings = { place: null, weather: null, snoozeMinutes: 9, clock: "24", progressBar: true, wakeLight: true, alarmLight: "flash" };
   let alarmSound = DEFAULT_SOUND;
 
   let mode: Mode = "set";
@@ -585,6 +621,21 @@ function main(): void {
   let previewEnd: ReturnType<typeof setTimeout> | null = null;
   let autoplayTimer: ReturnType<typeof setTimeout> | null = null;
   let phaseTimer: ReturnType<typeof setTimeout> | null = null;
+  // Whether the wheel has turned since the start screen came up: until then it asks for that.
+  let turned = false;
+  // How bright the light is, from 0 to 1, and when Start last turned it on.
+  let lit = 0;
+  let nightAt: number | null = null;
+  // Start has put the light out while it was growing towards the alarm.
+  let dawnOff = false;
+  let strobeOn = false;
+  // When the alarm was stopped, while the light is still on for that.
+  let morningAt: number | null = null;
+  let lightTimer: ReturnType<typeof setTimeout> | null = null;
+  let lightBusy: Promise<void> | null = null;
+  let lightFailed = false;
+  // Something was pressed while a request was on its way: the next one does not wait.
+  let lightSoon = false;
 
   /** Writing takes the bar a while, so it waits until the wheel has come to rest. */
   const saveChoices = () => {
@@ -667,6 +718,104 @@ function main(): void {
   // Refused when nothing is playing (the sound may have ended already): nothing to report.
   const stopSound = () => inTurn(() => del("audio/play").catch(() => undefined));
 
+  /* ---------- light ---------- */
+
+  /** How bright the alarm has the light, from 0 to 1: growing before it, all the way while it rings and for a while after. */
+  const dawnNow = (now: number): number => {
+    if (settings.alarmLight === "off") return 0;
+    if (mode === "ringing") return 1;
+    if (mode === "day") {
+      const passed = morningAt === null ? -1 : now - morningAt;
+      return passed < 0 ? 0 : Math.min(1, Math.max(0, (MORNING_LIGHT_MS - passed) / MORNING_FADE_MS));
+    }
+    if (mode !== "armed" || !settings.wakeLight || dawnOff) return 0;
+    return Math.min(1, Math.max(0, 1 - (target - now) / Math.max(1, Math.min(DAWN_MS, target - armedAt))));
+  };
+
+  /** The light Start has turned on, from 0 to 1. */
+  const nightNow = (now: number): number => {
+    const passed = nightAt === null || mode !== "armed" ? -1 : now - nightAt;
+    return passed < 0 ? 0 : Math.min(1, Math.max(0, (NIGHT_LIGHT_MS - passed) / NIGHT_FADE_MS));
+  };
+
+  const lightWanted = () => Math.max(dawnNow(Date.now()), nightNow(Date.now()));
+
+  /** The light's next color, and how long until the one after it. */
+  const nextLight = (now: number): [string, number] => {
+    if (mode === "ringing" && settings.alarmLight === "flash") {
+      lit = 1;
+      return [AMBER, FLASH_MS];
+    }
+    if (mode === "ringing" && settings.alarmLight === "strobe") {
+      lit = 1;
+      strobeOn = !strobeOn;
+      return strobeOn ? [AMBER, STROBE_ON_MS] : ["#000000", STROBE_OFF_MS];
+    }
+    const night = nightNow(now);
+    const wanted = Math.max(dawnNow(now), night);
+    lit += Math.min(LIGHT_STEP, Math.max(-LIGHT_STEP, wanted - lit));
+    // Squared, since the eye sees shares and not amounts.
+    const light = lit * lit < LIGHT_FAINTEST ? 0 : lit * lit;
+    return [mix("#000000", AMBER, light), lit !== wanted ? LIGHT_QUICK_STEP_MS : night === wanted && night < 1 ? LIGHT_FADE_STEP_MS : LIGHT_HOLD_MS];
+  };
+
+  const sendLight = (color: string) =>
+    post("display/draw", `{"application_name":"${APP}","priority":50,"led_notification_color":"${color.slice(0, 7)}FF","elements":[${written(KEEP_ALIVE[0])}]}`);
+
+  /** One request for the light, and the next one after it for as long as there is any. */
+  const stepLight = async (): Promise<void> => {
+    const now = Date.now();
+    let [color, wait] = nextLight(now);
+    try {
+      await sendLight(color);
+      lightFailed = false;
+    } catch (err) {
+      if (!lightFailed) report(err);
+      lightFailed = true;
+      wait = LIGHT_RETRY_MS;
+      lit = 0;
+    }
+    lightBusy = null;
+    if (stopped || (lit === 0 && lightWanted() === 0)) return;
+    lightTimer = setTimeout(runLight, lightSoon && !lightFailed ? 0 : Math.max(10, wait - (Date.now() - now)));
+    lightSoon = false;
+  };
+
+  const runLight = () => {
+    lightTimer = null;
+    lightBusy = stepLight();
+  };
+
+  /** Has the light follow what is wanted of it by now. `soon` does not wait for its next request, for when a button was pressed. */
+  const updateLight = (soon: boolean) => {
+    if (lightBusy !== null) {
+      lightSoon ||= soon;
+      return;
+    }
+    if ((lightTimer !== null && !soon) || (lit === 0 && lightWanted() === 0)) return;
+    if (lightTimer !== null) clearTimeout(lightTimer);
+    runLight();
+  };
+
+  /** Start turns the light on, or off when it is. While it still grows faintly towards the alarm, it counts as off. */
+  const switchLight = () => {
+    const now = Date.now();
+    const on = lightWanted() >= 0.5;
+    // Off is off until the alarm rings, but a light put out in the night still grows in the morning.
+    dawnOff = on && dawnNow(now) > 0;
+    nightAt = on ? null : now;
+    updateLight(true);
+  };
+
+  /** Puts the light out at once, before the app ends. */
+  const endLight = async (): Promise<void> => {
+    if (lightTimer !== null) clearTimeout(lightTimer);
+    lightTimer = null;
+    if (lightBusy === null && lit === 0) return;
+    await lightBusy;
+    await sendLight("#000000").catch(report);
+  };
+
   /* ---------- screens ---------- */
 
   /** Rows of the back display: a label on the left, a value on the right. */
@@ -703,41 +852,44 @@ function main(): void {
 
   const setElements = (): Element[] => {
     const now = Date.now();
-    const at = nextOccurrence(alarmMinutes, now);
-    return [
-      label("f_time", timeText(alarmMinutes), "extra_large", AMBER, 1, 8, "mid_left", "front"),
-      ...halfElements("f_time", alarmMinutes, AMBER_DIM, 3 + timeWidth(timeText(alarmMinutes))),
-      label("f_left", timeLeft(at, now), "small", AMBER_DIM, 71, 8, "mid_right", "front"),
-      label("b_time", fullTimeText(alarmMinutes), "extra_large", GRAY_BRIGHT, 74, 30, "center", "back"),
-      label("b_left", `in ${timeLeft(at, now)}`, "normal", GRAY_DIM, 74, 52, "center", "back"),
-      label("b_hint", "Press: start. Hold: sounds.", "small", GRAY_DIM, 74, 70, "center", "back"),
-    ];
+    const left = timeLeft(nextOccurrence(alarmMinutes, now), now);
+    // The dial turns several times a second: only what changes is made again.
+    const still = once("set", `${alarmMinutes} ${left} ${turned}`, () => {
+      const time = timeText(alarmMinutes);
+      // AM and PM begin 3 pixels in and are 5 wide.
+      const end = timeWidth(time) + (clock === "12" ? 8 : 1);
+      // Late in the morning or evening, AM and PM leave no room for the second word.
+      const asks = end < SET_WORDS_X ? ["SET", "ALARM"] : ["SET"];
+      return [
+        label("f_time", time, "extra_large", AMBER, 1, 8, "mid_left", "front"),
+        ...halfElements("f_time", alarmMinutes, AMBER_DIM, 3 + timeWidth(time)),
+        ...(turned
+          ? [label("f_left_name", "RINGS IN", "tiny", AMBER_DIM, SCREEN_WIDTH, 1, "top_right", "front"), label("f_left", left, "small", AMBER, 71, 11, "mid_right", "front")]
+          : asks.map((word, i) => label(`f_ask${i}`, word, "tiny", AMBER_DIM, 59, asks.length > 1 ? 2 + i * 6 : 5, "top_right", "front"))),
+        ...(turned ? [] : [label("b_ask", "Turn the wheel to set it.", "small", GRAY_BRIGHT, 74, 10, "center", "back")]),
+        label("b_time", fullTimeText(alarmMinutes), "extra_large", GRAY_BRIGHT, 74, 30, "center", "back"),
+        label("b_left", `in ${left}`, "normal", GRAY_DIM, 74, 52, "center", "back"),
+        label("b_hint", "Press: start. Hold: sounds.", "small", GRAY_DIM, 74, 70, "center", "back"),
+      ];
+    });
+    return turned ? still : [...still, ...dialElements(60, 2, 12)];
   };
 
   /** A dial seen from above, its mark going round clockwise with a fainter one trailing: turn the wheel. */
-  const dialElements = (): Element[] => {
+  const dialElements = (left: number, top: number, size: number): Element[] => {
     const dot = (id: string, step: number, color: string, z: number) => {
       const angle = (step / DIAL_STEPS) * 2 * Math.PI - Math.PI / 2;
-      const x = Math.round(63 + 4 * Math.cos(angle));
-      const y = Math.round(7 + 4 * Math.sin(angle));
+      const x = Math.round(left + size / 2 - 1 + (size / 2 - 3) * Math.cos(angle));
+      const y = Math.round(top + size / 2 - 1 + (size / 2 - 3) * Math.sin(angle));
       return { id, type: "rectangle", x, y, width: 2, height: 2, fill: "solid", fill_colors: [color], border_width: 0, z_index: z, display: "front" } as Element;
     };
     return [
-      {
-        id: "f_dial",
-        type: "rectangle",
-        x: 57,
-        y: 1,
-        width: 14,
-        height: 14,
-        radius: 7,
-        fill: "solid",
-        fill_colors: ["#FF9A3C28"],
-        border_width: 1,
-        border_color: AMBER_DIM,
-        z_index: 1,
-        display: "front",
-      } as Element,
+      ...once("dial", `${left} ${top} ${size}`, () => [
+        {
+          id: "f_dial", type: "rectangle", x: left, y: top, width: size, height: size, radius: size / 2, fill: "solid", fill_colors: ["#FF9A3C28"],
+          border_width: 1, border_color: AMBER_DIM, z_index: 1, display: "front",
+        } as Element,
+      ]),
       dot("f_dial_trail", dialStep - 1, "#FF9A3C70", 2),
       dot("f_dial_mark", dialStep, WAKE, 3),
     ];
@@ -749,7 +901,7 @@ function main(): void {
       return [
         label("f_line1", "Choose your", "small", AMBER, 1, 3, "mid_left", "front"),
         label("f_line2", "sound", "small", AMBER, 1, 11, "mid_left", "front"),
-        ...dialElements(),
+        ...dialElements(57, 1, 14),
         label("b_line1", "Choose your sound", "bold", GRAY_BRIGHT, 74, 34, "center", "back"),
         label("b_line2", "Turn the wheel to listen.", "small", GRAY_DIM, 74, 54, "center", "back"),
       ];
@@ -802,8 +954,14 @@ function main(): void {
   /** A view that is not there right now shows the alarm time instead. */
   const viewNow = (wanted: View): View => (viewsNow().includes(wanted) ? wanted : "both");
 
-  /** The view on the screen: the chosen one, but the weather while the alarm rings. */
-  const pageNow = (): View => (mode === "ringing" && weather !== null ? "degrees" : viewNow(view));
+  /** The view on the screen: the chosen one, but the weather while the alarm rings and after it. */
+  const pageNow = (): View => {
+    if (mode === "day") return weather !== null ? "degrees" : "time";
+    return mode === "ringing" && weather !== null ? "degrees" : viewNow(view);
+  };
+
+  /** The strength of the background: the chosen one, but all of it by day. */
+  const levelNow = (): number => (mode === "day" ? 100 : level);
 
   /** The color of the time, without its alpha: from amber on black to cream over the full background, a little with every step. */
   const inkNow = (): string => mix(AMBER, WAKE, depthNow(Date.now())).slice(0, 7);
@@ -823,12 +981,13 @@ function main(): void {
 
   /** How far the sunrise or sunset is that is going on right now: from -1 as its glow begins, 0 at its moment, to 1 as it ends. Null when there is none, or no background. */
   const glowing = (now: number): number | null => {
-    const at = glow === null || level === 0 ? null : (now - glow.at) / GLOW_MS;
+    const at = glow === null || levelNow() === 0 ? null : (now - glow.at) / GLOW_MS;
     return at !== null && at > -1 && at < 1 ? at : null;
   };
 
   /** The weather, as strong as the wheel has set it. A sunrise or sunset has its own sky, and only the clouds, rain and snow in front of it. */
   const weatherElements = (page: View, front: boolean): Element[] => {
+    const level = levelNow();
     if (weather === null || level === 0) return [];
     const path = sceneFile(weather, front ? "front" : page === "time" ? "mid" : "left");
     if (path === null) return [];
@@ -844,6 +1003,7 @@ function main(): void {
   const skyElements = (at: number): Element[] => {
     if (glow === null) return [];
     const { kind } = glow;
+    const level = levelNow();
     // In steps: the eye sees no smaller ones.
     const step = Math.round(at * 20) / 20;
     return once("sky", `${kind} ${step} ${level}`, () => {
@@ -863,7 +1023,7 @@ function main(): void {
     if (glow === null) return [];
     const { start, moment, end, sun: color } = SUN_LOOKS[glow.kind];
     const row = Math.round(at < 0 ? moment + (start - moment) * -at : moment + (end - moment) * at);
-    return [box("f_sun", page === "time" ? SUN_X.mid : SUN_X.left, row - (SUN_SIZE - 1) / 2, SUN_SIZE, SUN_SIZE, Z.sun, [color + alphaHex((255 * level) / 100)], (SUN_SIZE + 1) / 2)];
+    return [box("f_sun", page === "time" ? SUN_X.mid : SUN_X.left, row - (SUN_SIZE - 1) / 2, SUN_SIZE, SUN_SIZE, Z.sun, [color + alphaHex((255 * levelNow()) / 100)], (SUN_SIZE + 1) / 2)];
   };
 
   /** Information over a background of this strength: with a thin dark outline, so it reads on every one of them. */
@@ -931,7 +1091,7 @@ function main(): void {
   };
 
   /** How strong the background is behind the information, from 0 to 1. */
-  const depthNow = (now: number): number => (weather !== null || glowing(now) !== null ? level / 100 : 0);
+  const depthNow = (now: number): number => (weather !== null || glowing(now) !== null ? levelNow() / 100 : 0);
 
   /** The information over its background. */
   const clockElements = (now: number, bright: boolean): Element[] => {
@@ -1035,7 +1195,7 @@ function main(): void {
     // Open-Meteo asks for its name next to its data, and the scene behind the information is that too.
     if (weather !== null && (degrees || level > 0)) elements.push(label("b_credit", "Weather: Open-Meteo.com", "small", GRAY_DIM, 74, 62, "center", "back"));
     else if (weather === null && trouble !== null) elements.push(label("b_credit", trouble, "small", GRAY_DIM, 74, 62, "center", "back"));
-    elements.push(label("b_hint", "OK: settings", "small", GRAY_DIM, 74, 74, "center", "back"));
+    elements.push(label("b_hint", "OK: settings. Start: light.", "small", GRAY_DIM, 74, 74, "center", "back"));
     return elements;
   };
 
@@ -1047,6 +1207,26 @@ function main(): void {
       label("b_hint", "OK: snooze. Start: stop.", "small", GRAY_DIM, 74, 62, "center", "back"),
       ...(weather !== null ? [label("b_credit", "Weather: Open-Meteo.com", "small", GRAY_DIM, 74, 74, "center", "back")] : []),
     ];
+  };
+
+  /** The rest of the day after an alarm: the time and the temperature over the weather. */
+  const dayElements = (): Element[] => {
+    const now = Date.now();
+    const time = fullTimeText(minutesAt(now));
+    const hint = dawnNow(now) > 0 ? "Start: light off. Back: set alarm." : "Start: set alarm.";
+    const back = once("back day", `${time} ${weather?.kind} ${weather?.degrees} ${trouble} ${hint}`, () => [
+      label("b_time", time, "extra_large", GRAY_BRIGHT, 74, 22, "center", "back"),
+      ...(weather !== null
+        ? [
+            label("b_w_now", `${weather.degrees}${weather.unit}, ${WEATHER_NAMES[weather.kind].toLowerCase()}`, "normal", GRAY_BRIGHT, 74, 42, "center", "back"),
+            label("b_credit", "Weather: Open-Meteo.com", "small", GRAY_DIM, 74, 58, "center", "back"),
+          ]
+        : trouble !== null
+          ? [label("b_credit", trouble, "small", GRAY_DIM, 74, 58, "center", "back")]
+          : []),
+      label("b_hint", hint, "small", GRAY_DIM, 74, 72, "center", "back"),
+    ]);
+    return [...clockElements(now, true), ...back];
   };
 
   /* ---------- state changes ---------- */
@@ -1119,7 +1299,8 @@ function main(): void {
     restoreVolume();
     mode = "set";
     sun = null;
-    screen.show(setElements);
+    updateLight(true);
+    askForTurn();
     scheduleSetRefresh();
   };
 
@@ -1175,6 +1356,13 @@ function main(): void {
     screen.show(elements);
   };
 
+  /** The start screen as it opens: next to the time, a turning dial says how to set it. */
+  const askForTurn = () => {
+    stopPreview();
+    turned = false;
+    startDial(setElements);
+  };
+
   /** Shows the sound under the cursor and plays it once the wheel has come to rest. */
   const browseSound = () => {
     stopPreview();
@@ -1222,6 +1410,7 @@ function main(): void {
   /** An alarm is a time of day: when the clocks change, or the bar's time zone, its moment moves along. */
   const followClock = () => {
     if (mode === "set") screen.show(setElements);
+    if (mode === "day") screen.show(dayElements);
     if (mode !== "armed" || targetOffset === offsetMs) return;
     if (targetOffset === null) {
       screen.show(armedElements);
@@ -1411,9 +1600,10 @@ function main(): void {
     screen.show(armedElements);
   };
 
-  /** Draws the armed screen after something it shows has changed. */
+  /** Draws the armed screen, or the one after the alarm, when something it shows has changed. */
   const showArmed = () => {
     if (mode === "armed") screen.show(armedElements);
+    if (mode === "day") screen.show(dayElements);
   };
 
   /** Looks for a sunrise or sunset that is going on right now, whatever the alarm: once a minute, since it takes the bar a moment. */
@@ -1488,6 +1678,7 @@ function main(): void {
     refreshOffset();
     refreshWeather();
     findGlow();
+    updateLight(false);
     // Once the sun has drifted out of sight, the next sunrise or sunset takes its place, if one comes before the alarm.
     if (sun !== null && !sun.last && now >= sun.gone) {
       const next = sunPath(now);
@@ -1557,6 +1748,9 @@ function main(): void {
     arming = !snooze;
     armedAt = from;
     target = at;
+    nightAt = null;
+    dawnOff = false;
+    updateLight(true);
     targetOffset = snooze ? null : offsetMs;
     refreshWeather();
     findGlow();
@@ -1574,6 +1768,8 @@ function main(): void {
   const ring = () => {
     stopTimers();
     mode = "ringing";
+    strobeOn = false;
+    updateLight(true);
     const startedAt = Date.now();
     let seconds = 0;
     playScene();
@@ -1586,9 +1782,39 @@ function main(): void {
       if (seconds % RING_REPEAT_S === 0) playSound();
       if (Date.now() - startedAt > RING_GIVE_UP_MS) {
         stopSound();
-        enterSet();
+        // Nobody is there: no light either.
+        enterDay(false);
       }
     }, 1000);
+  };
+
+  /** Once a minute on the screen after the alarm. */
+  const scheduleDayRefresh = () => {
+    timer = setTimeout(() => {
+      timer = null;
+      if (mode !== "day") return;
+      refreshOffset();
+      refreshWeather();
+      findGlow();
+      screen.show(dayElements);
+      scheduleDayRefresh();
+    }, MINUTE_MS - (Date.now() % MINUTE_MS) + 20);
+  };
+
+  /** After the alarm was stopped: the light stays on for a while, and the time and the weather until the next alarm is to be set. */
+  const enterDay = (light: boolean) => {
+    stopTimers();
+    restoreBrightness();
+    restoreVolume();
+    mode = "day";
+    sun = null;
+    morningAt = light ? Date.now() : null;
+    updateLight(true);
+    refreshWeather();
+    findGlow();
+    playScene();
+    screen.show(dayElements);
+    scheduleDayRefresh();
   };
 
   /* ---------- input ---------- */
@@ -1618,6 +1844,9 @@ function main(): void {
     const step = gap < 90 ? 15 : gap < 220 ? 5 : 1;
     const next = step === 1 ? alarmMinutes + delta : (delta > 0 ? Math.floor(alarmMinutes / step) + 1 : Math.ceil(alarmMinutes / step) - 1) * step;
     alarmMinutes = ((next % 1440) + 1440) % 1440;
+    // The dial has done its work.
+    if (!turned) stopPreview();
+    turned = true;
     screen.show(setElements);
   };
 
@@ -1626,7 +1855,8 @@ function main(): void {
     stopTimers();
     stopPreview();
     clearPhaseTimer();
-    screen.show(() => []);
+    // The light's requests have something on the display with them, so they come before it is cleared.
+    void endLight().then(() => screen.show(() => []));
     // Not detached from inside the handler itself: with nothing else left, the unbind stops the app while it is still running.
     setTimeout(unbind, 0);
   };
@@ -1661,7 +1891,7 @@ function main(): void {
         // Back first returns the alarm time to the current time and forgets the saved one; Back again leaves.
         localStorage.removeItem(STORE_KEY);
         alarmMinutes = currentMinutes();
-        screen.show(setElements);
+        askForTurn();
       } else if (event.key === "back") {
         quit();
       } else {
@@ -1681,10 +1911,21 @@ function main(): void {
         if (event.key === "back") enterSet();
       } else if (event.key === "ok") {
         setDial(dial === "choose" ? "change" : "choose");
+      } else if (event.key === "start") {
+        switchLight();
       } else if (event.key === "back") {
         // Out of the quick settings first; only from the information does Back turn the alarm off.
         if (dial === "info") enterSet();
         else setDial("info");
+      }
+    } else if (mode === "day") {
+      // Start and OK put the light out first, while it is on.
+      if (event.key !== "back" && dawnNow(Date.now()) > 0) {
+        morningAt = null;
+        updateLight(true);
+        screen.show(dayElements);
+      } else {
+        enterSet();
       }
     } else {
       // Ringing: only OK snoozes, Start and Back both stop the alarm.
@@ -1693,7 +1934,7 @@ function main(): void {
         const now = Date.now();
         arm(now, now + settings.snoozeMinutes * MINUTE_MS, true);
       } else {
-        enterSet();
+        enterDay(true);
       }
     }
   });

@@ -53,6 +53,36 @@
       "max": 30,
       "step": 1
     },
+    "wake_light": {
+      "type": "boolean",
+      "label": "Wake-up light",
+      "description": "The light around Start grows for 10 minutes before the alarm.",
+      "default": true
+    },
+    "alarm_light": {
+      "type": "enum",
+      "label": "Alarm light",
+      "description": "What the light does while the alarm rings. Off also turns off the wake-up light. Strobe is short, quick flashes.",
+      "default": "flash",
+      "options": [
+        {
+          "value": "off",
+          "label": "Off"
+        },
+        {
+          "value": "on",
+          "label": "On"
+        },
+        {
+          "value": "flash",
+          "label": "Flash"
+        },
+        {
+          "value": "strobe",
+          "label": "Strobe"
+        }
+      ]
+    },
     "progress_bar": {
       "type": "boolean",
       "label": "Progress line",
