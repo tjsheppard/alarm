@@ -105,7 +105,7 @@ const GLOW_MS = 30 * MINUTE_MS;
 const BESIDE_WIDTH = 38;
 const SCREEN_HEIGHT = 16;
 /** Layers of the front display, from the back to the front. */
-const Z = { weather: 1, sky: 2, sun: 3, front: 4, horizon: 5, ground: 6, outline: 7, info: 8, track: 9, fill: 10, value: 11, effect: 12 };
+const Z = { weather: 1, sky: 2, sun: 3, front: 4, horizon: 5, ground: 6, outline: 7, info: 8, strip: 9, track: 10, fill: 11, value: 12, effect: 13 };
 // From this much of the background's light on, the information has its full outline.
 const FULL_OUTLINE = 0.4;
 const OUTLINE_ALPHA = 150;
@@ -127,8 +127,10 @@ const LISTEN_MS = 8000;
 const LIFT = 3;
 const STRIP_Y = 10;
 const STRIP_HEIGHT = SCREEN_HEIGHT - STRIP_Y;
-// Auto is a place of its own at the end of the brightness.
+// Auto is a place of its own below the lowest brightness: in the dark, the way there is through less light and not through more.
 const AUTO_WIDTH = 20;
+// The wave between a quick setting's name and value: it moves while the alarm sound plays, and is a flat line otherwise.
+const WAVE_WIDTH = 9;
 const WEATHER_REFRESH_MS = 30 * MINUTE_MS;
 const WEATHER_RETRY_MS = 5 * MINUTE_MS;
 // Without Wi-Fi asking costs nothing, and the weather should come soon after the bar is back on it.
@@ -206,6 +208,8 @@ const alphaHex = (alpha: number) => Math.round(alpha).toString(16).padStart(2, "
 /** A color between two, without alpha: `a` at 0, `b` at 1. */
 const mix = (a: string, b: string, t: number) =>
   `#${[1, 3, 5].map((i) => alphaHex(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t)).join("")}`;
+/** Width of capitals, digits and % in the tiny font, with the pixel after them: 4 px each, a few of them 5 or 6. */
+const tinyWidth = (text: string) => text.split("").reduce((sum, letter) => sum + ("MVWY".includes(letter) ? 6 : "KNOQUZ%".includes(letter) ? 5 : 4), 0);
 /** Width of a time in the extra_large font: digits are 7 px wide, a 1 only 4, the colon 2, with a pixel between them. */
 const timeWidth = (time: string) => 6 + time.replace(":", "").split("").reduce((sum, digit) => sum + (digit === "1" ? 4 : 7), 0);
 
@@ -254,15 +258,15 @@ function currentMinutes(): number {
   return minutesAt(Date.now());
 }
 
-/** The alarm time saved by the last arming, or the current time when there is none. */
-function loadStoredAlarm(): number {
+/** The alarm time saved by the last arming, or null when there is none. */
+function loadStoredAlarm(): number | null {
   const stored = localStorage.getItem(STORE_KEY);
   const match = stored === null ? null : /^(\d{1,2}):(\d{2})$/.exec(stored);
   if (match) {
     const minutes = Number(match[1]) * 60 + Number(match[2]);
     if (minutes < 24 * 60) return minutes;
   }
-  return currentMinutes();
+  return null;
 }
 
 /** The sound chosen in the app, or null when none has been chosen yet. */
@@ -557,6 +561,8 @@ function main(): void {
 
   let mode: Mode = "set";
   let alarmMinutes = 0;
+  // With no alarm time saved or dialled in, the start screen shows the current time and keeps up with it.
+  let followsClock = false;
   let armedAt = 0;
   let ready = false;
   let target = 0;
@@ -694,7 +700,8 @@ function main(): void {
       localStorage.setItem(VOLUME_BEFORE_KEY, String(volumeBefore));
     }
     if (volumeNow === volume) return;
-    await post(`audio/volume?volume=${volume}`);
+    // Silent: the bar would play a sound of its own at each change.
+    await post(`audio/volume?volume=${volume}&silent=1`);
     volumeNow = volume;
   };
 
@@ -702,7 +709,7 @@ function main(): void {
   const restoreVolume = () =>
     inTurn(async () => {
       if (volumeBefore === null) return;
-      await post(`audio/volume?volume=${volumeBefore}`);
+      await post(`audio/volume?volume=${volumeBefore}&silent=1`);
       volumeNow = volumeBefore;
       volumeBefore = null;
       localStorage.removeItem(VOLUME_BEFORE_KEY);
@@ -852,6 +859,7 @@ function main(): void {
 
   const setElements = (): Element[] => {
     const now = Date.now();
+    if (followsClock) alarmMinutes = minutesAt(now);
     const left = timeLeft(nextOccurrence(alarmMinutes, now), now);
     // The dial turns several times a second: only what changes is made again.
     const still = once("set", `${alarmMinutes} ${left} ${turned}`, () => {
@@ -1122,23 +1130,31 @@ function main(): void {
 
   /** One of the quick settings, small along the bottom: its name and value, and while the wheel changes it a bar behind them. */
   const stripElements = (): Element[] =>
-    once("strip", `${dial} ${knob} ${knobValue()}`, () => {
+    once("strip", `${dial} ${knob} ${knobValue()} ${previewing}`, () => {
       const middle = STRIP_Y + STRIP_HEIGHT / 2;
       const text = (id: string, value: string, color: string, x: number, align: string) =>
         ({ ...label(`f_${knob}_${id}`, value, "tiny", color, x, middle, align, "front"), z_index: Z.value }) as Element;
-      const elements = [box("f_strip", 0, STRIP_Y, SCREEN_WIDTH, STRIP_HEIGHT, Z.track, ["#000000C0"])];
+      const elements = [box("f_strip", 0, STRIP_Y, SCREEN_WIDTH, STRIP_HEIGHT, Z.strip, ["#000000C0"])];
       if (dial === "choose") {
         elements.push(text("name", knob.toUpperCase(), WAKE, 1, "mid_left"));
         if (knobValue() !== "") elements.push(text("value", knobValue(), AMBER, SCREEN_WIDTH, "mid_right"));
         return elements;
       }
       const auto = knob === "brightness" && brightness === "auto";
-      const room = knob === "brightness" ? SCREEN_WIDTH - AUTO_WIDTH - 1 : SCREEN_WIDTH;
+      const from = knob === "brightness" ? AUTO_WIDTH + 1 : 0;
+      const room = SCREEN_WIDTH - from;
       const filled = knob === "background" ? level : knob === "volume" ? (loudness() ?? 0) : knob === "sound" ? 100 : typeof brightness === "number" ? brightness : 0;
-      elements.push(box("f_bar", 0, STRIP_Y, room, STRIP_HEIGHT, Z.track, ["#FF9A3C30"]), text("name", knob.toUpperCase(), auto ? WAKE_DIM : WAKE, 1, "mid_left"));
-      if (filled > 0) elements.push(box("f_bar_fill", 0, STRIP_Y, Math.max(1, Math.round((room * filled) / 100)), STRIP_HEIGHT, Z.fill, ["#B0601CFF"]));
+      elements.push(box("f_bar", from, STRIP_Y, room, STRIP_HEIGHT, Z.track, ["#FF9A3C30"]), text("name", knob.toUpperCase(), auto ? WAKE_DIM : WAKE, from + 1, "mid_left"));
+      if (filled > 0) elements.push(box("f_bar_fill", from, STRIP_Y, Math.max(1, Math.round((room * filled) / 100)), STRIP_HEIGHT, Z.fill, ["#B0601CFF"]));
       if (knob !== "brightness") elements.push(text("value", knobValue(), WAKE, SCREEN_WIDTH, "mid_right"));
-      else elements.push(box("f_auto", SCREEN_WIDTH - AUTO_WIDTH, STRIP_Y, AUTO_WIDTH, STRIP_HEIGHT, Z.fill, [auto ? AMBER : "#FF9A3C30"]), text("auto", "AUTO", auto ? "#000000FF" : AMBER_DIM, SCREEN_WIDTH - AUTO_WIDTH + 1, "mid_left"));
+      else elements.push(box("f_auto", 0, STRIP_Y, AUTO_WIDTH, STRIP_HEIGHT, Z.fill, [auto ? AMBER : "#FF9A3C30"]), text("auto", "AUTO", auto ? "#000000FF" : AMBER_DIM, 1, "mid_left"));
+      if (knob === "sound" || knob === "volume") {
+        // In the middle between the last pixel of the name and the first of the value.
+        const x = Math.round((tinyWidth(knob.toUpperCase()) + SCREEN_WIDTH - tinyWidth(knobValue()) - WAVE_WIDTH) / 2);
+        // The bar itself moves the wave, for as long as the sound is heard.
+        if (previewing) elements.push({ id: "f_wave", type: "animation", path: "animations/wave.anim", x, y: STRIP_Y, opacity: 100, z_index: Z.value, display: "front" } as Element);
+        else elements.push(box("f_flat", x, STRIP_Y + 2, WAVE_WIDTH, 1, Z.value, [WAKE]));
+      }
       return elements;
     });
 
@@ -1147,7 +1163,7 @@ function main(): void {
     const change = dial === "change";
     const name = { brightness: "Brightness", volume: "Alarm volume", sound: "Alarm sound", background: "Background" }[knob];
     const place = `${soundIndex(alarmSound) + 1}/${CUSTOM_SOUNDS.length}`;
-    const how = { brightness: brightness === "auto" ? "The bar adjusts by itself." : "After 100% comes Auto.", volume: "Turn, then listen.", sound: `${place}. Turn, then listen.`, background: "Turn to fade it in or out." };
+    const how = { brightness: brightness === "auto" ? "The bar adjusts by itself." : "Below 5% comes Auto.", volume: "Turn, then listen.", sound: `${place}. Turn, then listen.`, background: "Turn to fade it in or out." };
     return [
       label("b_a_name", name.toUpperCase(), "small", GRAY_DIM, 74, 10, "center", "back"),
       label("b_a_value", knobValue() || "...", "bold", GRAY_BRIGHT, 74, 30, "center", "back"),
@@ -1156,10 +1172,12 @@ function main(): void {
     ];
   };
 
-  /** The quick settings there are to turn to: a background only when something can be behind the information. */
+  /** The quick settings there are to turn to: the background only while something is behind the information, the weather or a sunrise or sunset. */
   const knobsNow = (): Knob[] => {
     const knobs: Knob[] = ["brightness", "volume", "sound"];
-    if (weather !== null || place !== null) knobs.push("background");
+    const sky = glow !== null && Math.abs(Date.now() - glow.at) < GLOW_MS;
+    // It does not go away under the wheel, should the weather do so just then.
+    if (weather !== null || sky || (dial !== "info" && knob === "background")) knobs.push("background");
     return knobs;
   };
 
@@ -1274,14 +1292,14 @@ function main(): void {
     setBrightness(brightnessOwn);
   };
 
-  /** One step brighter or darker. Auto comes after the brightest, so turning it down in the dark never ends in a bright room. */
+  /** One step brighter or darker, with Auto below the darkest. */
   const turnBrightness = (delta: number) => {
     if (brightness === null) return;
     const now = brightness;
     let next: Brightness = now;
-    if (now === "auto") next = delta > 0 ? "auto" : 100;
-    else if (delta > 0) next = BRIGHTNESS_STEPS.find((step) => step > now) ?? "auto";
-    else next = BRIGHTNESS_STEPS.filter((step) => step < now).pop() ?? now;
+    if (now === "auto") next = delta > 0 ? BRIGHTNESS_STEPS[0] : "auto";
+    else if (delta > 0) next = BRIGHTNESS_STEPS.find((step) => step > now) ?? now;
+    else next = BRIGHTNESS_STEPS.filter((step) => step < now).pop() ?? "auto";
     if (next === now) return;
     if (brightnessBefore === null) {
       brightnessBefore = now;
@@ -1504,7 +1522,7 @@ function main(): void {
         return [...pieces(Date.now(), true).filter(({ id }) => !ids.includes(id)), ...things.map(({ element }, i) => moved(element, now[i][0], now[i][1]))];
       },
       // Things on the move go without their outline: the fewer there are, the smoother it is.
-      gone: ids.flatMap((id) => OUTLINE.map((_, i) => `${id}_o${i}`)),
+      gone: ["f_wave", ...ids.flatMap((id) => OUTLINE.map((_, i) => `${id}_o${i}`))],
       added: dotsNow,
       arrived: things.filter(({ out }) => !out).map(({ element }) => element),
     });
@@ -1564,9 +1582,11 @@ function main(): void {
       autoplayTimer = null;
       previewing = true;
       playSound();
+      showArmed();
       previewEnd = setTimeout(() => {
         previewEnd = null;
         previewing = false;
+        showArmed();
       }, (SOUND_SECONDS[alarmSound] ?? 5) * 1000 + 200);
     }, AUTOPLAY_MS);
   };
@@ -1844,6 +1864,7 @@ function main(): void {
     const step = gap < 90 ? 15 : gap < 220 ? 5 : 1;
     const next = step === 1 ? alarmMinutes + delta : (delta > 0 ? Math.floor(alarmMinutes / step) + 1 : Math.ceil(alarmMinutes / step) - 1) * step;
     alarmMinutes = ((next % 1440) + 1440) % 1440;
+    followsClock = false;
     // The dial has done its work.
     if (!turned) stopPreview();
     turned = true;
@@ -1887,14 +1908,15 @@ function main(): void {
         leaveSound();
       }
     } else if (mode === "set") {
-      if (event.key === "back" && alarmMinutes !== currentMinutes()) {
+      if (event.key === "back" && !followsClock && alarmMinutes !== currentMinutes()) {
         // Back first returns the alarm time to the current time and forgets the saved one; Back again leaves.
         localStorage.removeItem(STORE_KEY);
-        alarmMinutes = currentMinutes();
+        followsClock = true;
         askForTurn();
       } else if (event.key === "back") {
         quit();
       } else {
+        followsClock = false;
         localStorage.setItem(STORE_KEY, minutesToHM(alarmMinutes));
         const minutes = alarmMinutes;
         // The offset is read again first, so the alarm lands on the right hour across a summer time change.
@@ -1947,7 +1969,9 @@ function main(): void {
     .catch(report)
     .then(() => {
       if (stopped) return;
-      alarmMinutes = loadStoredAlarm();
+      const storedAlarm = loadStoredAlarm();
+      followsClock = storedAlarm === null;
+      if (storedAlarm !== null) alarmMinutes = storedAlarm;
       clock = settings.clock;
       alarmSound = loadStoredSound() ?? DEFAULT_SOUND;
       volume = loadStoredVolume();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draws the weather scenes into src/animations. Needs nothing but Python: python3 tools/weather-art.py
+"""Draws the weather scenes, and the wave next to a sound that plays, into src/animations. Needs nothing but Python: python3 tools/weather-art.py
 
 The bar plays an animation by itself, many times faster than the app could draw it. So each scene is one whole animation: it moves
 for 5 seconds, slows down over 4 more, and ends on the picture it began with, where the bar leaves it standing. A scene whose sun,
@@ -343,7 +343,7 @@ def pack_mask(mask):
     return 4, len(mask), bytes(int(bits[i:i + 8].ljust(8, "0"), 2) for i in range(0, len(bits), 8))
 
 
-def save_animation(name, frames, clear):
+def save_animation(name, frames, clear, w=W, h=H, fps=None):
     """Each picture holds only what is different from the one before it. `clear` keeps the transparency."""
     order = (lambda c: bytes((c[2], c[1], c[0], c[3]))) if clear else (lambda c: bytes((c[2], c[1], c[0])))
     chunks, before, longest_mask, longest_pixels = [], None, 0, 0
@@ -357,9 +357,27 @@ def save_animation(name, frames, clear):
     section = lambda start: struct.pack("<III", 0, len(chunks) - 1, start) + b"default\0"
     start = struct.calcsize("<8sBBBBHHBBIIII") + len(section(0))
     body = b"".join(chunks)
-    head = struct.pack("<8sBBBBHHBBIIII", b"bicycle1", 0, W, H, 2 if clear else 0, longest_mask, longest_pixels, FPS, 0, len(section(0)), len(body), 1, len(chunks))
+    head = struct.pack("<8sBBBBHHBBIIII", b"bicycle1", 0, w, h, 2 if clear else 0, longest_mask, longest_pixels, fps or FPS, 0, len(section(0)), len(body), 1, len(chunks))
     with open(os.path.join(SRC, "animations", name + ".anim"), "wb") as f:
         f.write(head + section(start) + body)
+
+
+# ---------- the wave ----------
+
+# Longer than any sound: the app takes it away when the sound ends.
+WAVE_SECONDS, WAVE_FPS = 7, 10
+WAVE_BARS, WAVE_H = 5, 5
+
+
+def wave(step):
+    """9x5: five thin bars around a middle line, each going up and down at a pace of its own."""
+    p = Picture(2 * WAVE_BARS - 1, WAVE_H)
+    for bar in range(WAVE_BARS):
+        t = step / WAVE_FPS * 2 * math.pi
+        loud = 0.5 + 0.3 * math.sin(t * (1.1 + 0.23 * bar) + 1.9 * bar) + 0.2 * math.sin(t * 2.3 + 2.6 * bar)
+        reach = min(2, int(3 * max(0, loud)))
+        p.box(2 * bar, 2 - reach, 1, 2 * reach + 1, "#FFE9C0FF")
+    return [c for row in p.px for c in row]
 
 
 def main():
@@ -371,6 +389,8 @@ def main():
             save_animation(name + "_mid", [frame(name, phase, MIDDLE_X, False) for phase in phases()], False)
         if not all(layer.get("far") for layer in layers):
             save_animation(name + "_front", [frame(name, phase, CLEAR_OF_SUN_X, True) for phase in phases()], True)
+
+    save_animation("wave", [wave(step) for step in range(WAVE_SECONDS * WAVE_FPS)], True, 2 * WAVE_BARS - 1, WAVE_H, WAVE_FPS)
 
 
 main()
